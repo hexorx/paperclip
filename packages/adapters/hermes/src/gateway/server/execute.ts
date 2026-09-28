@@ -57,6 +57,8 @@ type ExecutionState = {
   runId: string;
   outputChunks: string[];
   lastEventName: string | null;
+  eventGap: boolean;
+  eventTerminalSeen: boolean;
   terminal: TerminalState | null;
   resolveTerminal: (state: TerminalState) => void;
   terminalPromise: Promise<TerminalState>;
@@ -159,6 +161,7 @@ const TERMINAL_STATUSES = new Set([
   "canceled",
   "stopped",
   "interrupted",
+  "timeout",
 ]);
 
 const FAILURE_STATUSES = new Set(["failed", "error"]);
@@ -537,6 +540,8 @@ function createExecutionState(runId: string): ExecutionState {
     runId,
     outputChunks: [],
     lastEventName: null,
+    eventGap: false,
+    eventTerminalSeen: false,
     terminal: null,
     resolveTerminal,
     terminalPromise,
@@ -578,6 +583,7 @@ async function handleEvent(
   const record = asRecord(parsed);
   const eventName = eventNameFromData(parsed, frame.event);
   state.lastEventName = eventName;
+  if (eventName === "compatibility.gap" || record?.event_gap === true) state.eventGap = true;
   const delta = asString(record?.delta, "") || asString(record?.text_delta, "");
   const sanitizedDelta = eventName === "message.delta" && delta ? redactText(delta) : null;
   const redacted = redactForLog(parsed, [], 0, redactText);
@@ -595,6 +601,7 @@ async function handleEvent(
 
   const status = extractStatus(parsed) ?? (eventName?.startsWith("run.") ? eventName.slice(4) : null);
   if (status && TERMINAL_STATUSES.has(status)) {
+    state.eventTerminalSeen = true;
     markTerminal(state, {
       runId: state.runId,
       status,
@@ -638,6 +645,7 @@ async function pollStatus(input: {
         headers: input.headers,
         signal: input.signal,
       });
+      if (asRecord(status)?.event_gap === true) input.state.eventGap = true;
       const normalized = extractStatus(status);
       if (normalized && TERMINAL_STATUSES.has(normalized)) {
         markTerminal(input.state, {
@@ -672,6 +680,7 @@ async function consumeEvents(input: {
         signal: input.signal,
       });
       if (!response.ok) {
+        if (response.status === 409) input.state.eventGap = true;
         await input.ctx.onLog("stderr", `[hermes-gateway] event stream HTTP ${response.status}; falling back to polling\n`);
         await delay(input.reconnectMs, input.signal);
         continue;
@@ -759,6 +768,7 @@ function extractErrorMessage(value: unknown): string | null {
 }
 
 function terminalResultCode(status: string): { exitCode: number; signal: string | null; errorCode: string | null } {
+  if (status === "timeout") return { exitCode: 1, signal: null, errorCode: "hermes_gateway_timeout" };
   if (status === "completed") return { exitCode: 0, signal: null, errorCode: null };
   if (FAILURE_STATUSES.has(status)) return { exitCode: 1, signal: null, errorCode: "hermes_gateway_run_failed" };
   if (CANCELLED_STATUSES.has(status)) return { exitCode: 1, signal: "SIGTERM", errorCode: "hermes_gateway_cancelled" };
@@ -770,6 +780,7 @@ export function mapFinalResultForTest(input: {
   outputChunks: string[];
   sessionKey: string | null;
   strategy: SessionKeyStrategy;
+  eventGap?: boolean;
   redactText?: TextRedactor;
 }): AdapterExecutionResult {
   const redactText = input.redactText ?? sanitizeSensitiveText;
@@ -779,7 +790,10 @@ export function mapFinalResultForTest(input: {
   );
   const sessionId = extractSessionId(payload) ?? input.sessionKey;
   const sessionDisplayId = sessionId ? redactText(sessionId) : null;
-  const mapped = terminalResultCode(input.terminal.status);
+  const eventGap = input.eventGap === true || payload.event_gap === true;
+  const mapped = eventGap
+    ? { exitCode: 1, signal: null, errorCode: "hermes_gateway_event_gap" }
+    : terminalResultCode(input.terminal.status);
   const usage = parseUsage(payload);
   const costUsd = parseCostUsd(payload);
   const rawErrorMessage = mapped.errorCode
@@ -795,7 +809,7 @@ export function mapFinalResultForTest(input: {
   return {
     exitCode: mapped.exitCode,
     signal: effectiveSignal,
-    timedOut: false,
+    timedOut: input.terminal.status === "timeout",
     provider: "hermes_gateway",
     model: extractModel(payload),
     ...(effectiveErrorCode ? { errorCode: effectiveErrorCode } : {}),
@@ -815,6 +829,7 @@ export function mapFinalResultForTest(input: {
     resultJson: {
       run_id: input.terminal.runId,
       status: resultStatus,
+      event_gap: eventGap,
       ...(terminalClassification.gatewayShutdown ? { gateway_status: input.terminal.status } : {}),
       session_id: sessionDisplayId,
       last_event: input.terminal.eventName ?? null,
@@ -1109,6 +1124,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   return mapFinalResultForTest({
     terminal: outcome,
     outputChunks: state.outputChunks,
+    eventGap: state.eventGap || !state.eventTerminalSeen,
     sessionKey,
     strategy,
     redactText,

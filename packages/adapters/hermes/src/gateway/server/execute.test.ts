@@ -604,7 +604,7 @@ describe("execute", () => {
     expect(logText).not.toContain(agentSessionKey);
   });
 
-  it("falls back to polling when SSE is unavailable", async () => {
+  it("retains polling output but fails closed when SSE never delivers a terminal event", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/v1/runs")) {
@@ -628,7 +628,8 @@ describe("execute", () => {
       pollIntervalMs: 250,
     }));
 
-    expect(result.exitCode).toBe(0);
+    expect(result.exitCode).toBe(1);
+    expect(result.errorCode).toBe("hermes_gateway_event_gap");
     expect(result.summary).toBe("polled done");
     expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/v1/runs/run-hermes-1"))).toBe(true);
   });
@@ -1197,6 +1198,26 @@ describe("testEnvironment", () => {
 });
 
 describe("mapFinalResultForTest", () => {
+  it("fails closed on an explicit event gap while retaining output and usage", () => {
+    const result = mapFinalResultForTest({
+      terminal: {
+        runId: "run-gap",
+        status: "completed",
+        payload: { status: "completed", output: "saved", usage: { input_tokens: 5 }, event_gap: true },
+      },
+      outputChunks: [],
+      sessionKey: null,
+      strategy: "issue",
+    });
+    expect(result).toMatchObject({
+      exitCode: 1,
+      errorCode: "hermes_gateway_event_gap",
+      summary: "saved",
+      usage: { inputTokens: 5 },
+      resultJson: { event_gap: true },
+    });
+  });
+
   it("maps failed statuses into adapter errors", () => {
     const result = mapFinalResultForTest({
       terminal: {
