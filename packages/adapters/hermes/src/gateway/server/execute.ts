@@ -32,6 +32,7 @@ import { classifyTerminalFailure } from "./terminal-failure.js";
 type SessionKeyStrategy = "issue" | "agent" | "run" | "none";
 
 type SseFrame = {
+  id?: string;
   event: string | null;
   data: string;
 };
@@ -509,16 +510,20 @@ export function parseSseFramesForTest(buffer: string): { frames: SseFrame[]; res
     const rawFrame = normalized.slice(offset, idx);
     offset = idx + 2;
     let event: string | null = null;
+    let id: string | undefined;
     const dataLines: string[] = [];
     for (const line of rawFrame.split("\n")) {
       if (!line || line.startsWith(":")) continue;
       if (line.startsWith("event:")) {
         event = line.slice("event:".length).trim();
+      } else if (line.startsWith("id:")) {
+        const value = line.slice(3).trimStart();
+        if (!value.includes("\0")) id = value;
       } else if (line.startsWith("data:")) {
         dataLines.push(line.slice("data:".length).trimStart());
       }
     }
-    if (dataLines.length > 0) frames.push({ event, data: dataLines.join("\n") });
+    if (dataLines.length > 0) frames.push({ event, data: dataLines.join("\n"), ...(id !== undefined ? { id } : {}) });
   }
   return { frames, rest: normalized.slice(offset) };
 }
@@ -658,11 +663,12 @@ async function consumeEvents(input: {
   reconnectMs: number;
   redactText?: TextRedactor;
 }): Promise<void> {
+  let lastEventId: string | undefined;
   while (!input.signal.aborted && !input.state.terminal) {
     try {
       const response = await fetch(apiUrl(input.baseUrl, `/v1/runs/${encodeURIComponent(input.state.runId)}/events`), {
         method: "GET",
-        headers: input.headers,
+        headers: { ...input.headers, ...(lastEventId ? { "Last-Event-ID": lastEventId } : {}) },
         signal: input.signal,
       });
       if (!response.ok) {
@@ -685,6 +691,7 @@ async function consumeEvents(input: {
             const parsed = parseSseFramesForTest(`${buffer}\n\n`);
             buffer = parsed.rest;
             for (const frame of parsed.frames) {
+              if (frame.id !== undefined) lastEventId = frame.id;
               await handleEvent(input.ctx, input.state, frame, input.redactText);
               if (input.state.terminal) break;
             }
@@ -695,6 +702,7 @@ async function consumeEvents(input: {
         const parsed = parseSseFramesForTest(buffer);
         buffer = parsed.rest;
         for (const frame of parsed.frames) {
+          if (frame.id !== undefined) lastEventId = frame.id;
           await handleEvent(input.ctx, input.state, frame, input.redactText);
           if (input.state.terminal) break;
         }

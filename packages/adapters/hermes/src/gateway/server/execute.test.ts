@@ -83,6 +83,26 @@ describe("parseSseFramesForTest", () => {
 });
 
 describe("execute", () => {
+  it("resumes event delivery with the last processed SSE cursor", async () => {
+    let connections = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v1/runs")) return Response.json({ run_id: "reconnect-run" });
+      if (url.endsWith("/events")) {
+        connections += 1;
+        if (connections === 1) return new Response(sseStream('id: 1\nevent: message.delta\ndata: {"delta":"a"}\n\n'));
+        expect(init?.headers).toMatchObject({ "Last-Event-ID": "1" });
+        return new Response(sseStream('id: 2\nevent: run.completed\ndata: {"status":"completed","output":"ab"}\n\n'));
+      }
+      return Response.json({ status: "running" });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await execute(makeCtx({ apiBaseUrl: "http://127.0.0.1:8642", apiKey: "secret-key", eventReconnectMs: 250 }));
+    expect(result.summary).toBe("ab");
+    expect(connections).toBe(2);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/v1/runs"))).toHaveLength(1);
+  });
+
   it("keeps consecutive streamed events parseable in the persisted stdout", async () => {
     const ctx = makeCtx({ apiBaseUrl: "http://127.0.0.1:8642", apiKey: "secret-key", timeoutSec: 5 });
     const deltas = ["Hello", " there\n", "world",
