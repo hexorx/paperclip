@@ -34,7 +34,7 @@ type SessionKeyStrategy = "issue" | "agent" | "run" | "none";
 type SseFrame = {
   id?: string;
   event: string | null;
-  data: string;
+  data?: string;
 };
 
 type HermesHttpError = Error & {
@@ -526,7 +526,9 @@ export function parseSseFramesForTest(buffer: string): { frames: SseFrame[]; res
         dataLines.push(line.slice("data:".length).trimStart());
       }
     }
-    if (dataLines.length > 0) frames.push({ event, data: dataLines.join("\n"), ...(id !== undefined ? { id } : {}) });
+    if (dataLines.length > 0 || id !== undefined) {
+      frames.push({ event, ...(dataLines.length > 0 ? { data: dataLines.join("\n") } : {}), ...(id !== undefined ? { id } : {}) });
+    }
   }
   return { frames, rest: normalized.slice(offset) };
 }
@@ -579,6 +581,7 @@ async function handleEvent(
   frame: SseFrame,
   redactText: TextRedactor = sanitizeSensitiveText,
 ): Promise<void> {
+  if (frame.data === undefined) return;
   const parsed = parseJsonData(frame.data);
   const record = asRecord(parsed);
   const eventName = eventNameFromData(parsed, frame.event);
@@ -809,7 +812,7 @@ export function mapFinalResultForTest(input: {
   return {
     exitCode: mapped.exitCode,
     signal: effectiveSignal,
-    timedOut: input.terminal.status === "timeout",
+    timedOut: !eventGap && input.terminal.status === "timeout",
     provider: "hermes_gateway",
     model: extractModel(payload),
     ...(effectiveErrorCode ? { errorCode: effectiveErrorCode } : {}),
@@ -1061,7 +1064,23 @@ async function executeGateway(
     // This adapter has no local child process, so crossing into the first
     // remote create request is its dispatch boundary. Report it before the
     // request can block so continuation gates may release their issue lock.
-    await ctx.onCancellationReady?.();
+    const readiness = await new Promise<"ready" | "timeout" | "cancelled">((resolve) => {
+      let settled = false;
+      const finish = (value: "ready" | "timeout" | "cancelled") => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        ctx.signal?.removeEventListener("abort", onReadinessCancel);
+        resolve(value);
+      };
+      const onReadinessCancel = () => finish("cancelled");
+      const timer = setTimeout(() => finish("timeout"), 30_000);
+      if (ctx.signal?.aborted) finish("cancelled");
+      else ctx.signal?.addEventListener("abort", onReadinessCancel, { once: true });
+      Promise.resolve().then(() => ctx.onCancellationReady?.()).then(() => finish("ready"), () => finish("timeout"));
+    });
+    if (readiness === "cancelled") return { exitCode: 1, signal: "SIGTERM", timedOut: false, errorCode: "hermes_gateway_cancelled", errorMessage: "Hermes gateway run cancelled by operator." };
+    if (readiness === "timeout") return { exitCode: 1, signal: null, timedOut: true, errorCode: "hermes_gateway_readiness_timeout", errorMessage: "Cancellation readiness deadline exceeded before provider dispatch.", resultJson: { status: "timeout", dispatched: false } };
     if (ctx.signal?.aborted) return { exitCode: 1, signal: "SIGTERM", timedOut: false, errorCode: "hermes_gateway_cancelled", errorMessage: "Hermes gateway run cancelled by operator." };
     ctx.onDispatch?.();
     proof.dispatched = true;
@@ -1147,6 +1166,8 @@ async function executeGateway(
       resultJson: {
         run_id: runId,
         status: extractStatus(finalStatus) ?? "timeout",
+        event_gap: state.eventGap || finalStatus?.event_gap === true,
+        timed_out: true,
         last_event: state.lastEventName,
         final_status: redactForLog(finalStatus, [], 0, redactText),
       },

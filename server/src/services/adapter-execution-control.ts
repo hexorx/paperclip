@@ -84,10 +84,11 @@ export async function registerAdapterExecutionControl(
   for (;;) {
     const pending = pendingUnregisteredAdapterStops.get(runId);
     if (!pending?.size) break;
-    await Promise.all([...pending]);
+    await Promise.race([Promise.all([...pending]), control.settled]);
+    if (control.finished) return;
   }
   // No await between observing no earlier Stop owners and publishing readiness.
-  adapterExecutionControls.set(runId, control);
+  if (!control.finished) adapterExecutionControls.set(runId, control);
 }
 
 function adapterStopTimeoutError(
