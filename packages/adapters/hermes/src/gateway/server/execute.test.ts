@@ -83,6 +83,26 @@ describe("parseSseFramesForTest", () => {
 });
 
 describe("execute", () => {
+  it("resumes event delivery with the last processed SSE cursor", async () => {
+    let connections = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v1/runs")) return Response.json({ run_id: "reconnect-run" });
+      if (url.endsWith("/events")) {
+        connections += 1;
+        if (connections === 1) return new Response(sseStream('id: 1\nevent: message.delta\ndata: {"delta":"a"}\n\n'));
+        expect(init?.headers).toMatchObject({ "Last-Event-ID": "1" });
+        return new Response(sseStream('id: 2\nevent: run.completed\ndata: {"status":"completed","output":"ab"}\n\n'));
+      }
+      return Response.json({ status: "running" });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await execute(makeCtx({ apiBaseUrl: "http://127.0.0.1:8642", apiKey: "secret-key", eventReconnectMs: 250 }));
+    expect(result.summary).toBe("ab");
+    expect(connections).toBe(2);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/v1/runs"))).toHaveLength(1);
+  });
+
   it("keeps consecutive streamed events parseable in the persisted stdout", async () => {
     const ctx = makeCtx({ apiBaseUrl: "http://127.0.0.1:8642", apiKey: "secret-key", timeoutSec: 5 });
     const deltas = ["Hello", " there\n", "world",
@@ -584,7 +604,7 @@ describe("execute", () => {
     expect(logText).not.toContain(agentSessionKey);
   });
 
-  it("falls back to polling when SSE is unavailable", async () => {
+  it("retains polling output but fails closed when SSE never delivers a terminal event", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/v1/runs")) {
@@ -608,7 +628,8 @@ describe("execute", () => {
       pollIntervalMs: 250,
     }));
 
-    expect(result.exitCode).toBe(0);
+    expect(result.exitCode).toBe(1);
+    expect(result.errorCode).toBe("hermes_gateway_event_gap");
     expect(result.summary).toBe("polled done");
     expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/v1/runs/run-hermes-1"))).toBe(true);
   });
@@ -1177,6 +1198,26 @@ describe("testEnvironment", () => {
 });
 
 describe("mapFinalResultForTest", () => {
+  it("fails closed on an explicit event gap while retaining output and usage", () => {
+    const result = mapFinalResultForTest({
+      terminal: {
+        runId: "run-gap",
+        status: "completed",
+        payload: { status: "completed", output: "saved", usage: { input_tokens: 5 }, event_gap: true },
+      },
+      outputChunks: [],
+      sessionKey: null,
+      strategy: "issue",
+    });
+    expect(result).toMatchObject({
+      exitCode: 1,
+      errorCode: "hermes_gateway_event_gap",
+      summary: "saved",
+      usage: { inputTokens: 5 },
+      resultJson: { event_gap: true },
+    });
+  });
+
   it("maps failed statuses into adapter errors", () => {
     const result = mapFinalResultForTest({
       terminal: {
@@ -1364,5 +1405,101 @@ describe("mapFinalResultForTest", () => {
       connectionFailure: { provider: "hermes_gateway", operation: "stream" },
     })).toBe(false);
     expect(hasHermesGatewayTerminalStopProof(null)).toBe(false);
+  });
+});
+
+
+describe("review regressions", () => {
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  it("preserves cursor-only updates and resets across chunk boundaries, ignoring NUL IDs", () => {
+    const first = parseSseFramesForTest("id: B\n\nid:");
+    expect(first.frames).toEqual([{ event: null, id: "B" }]);
+    const second = parseSseFramesForTest(first.rest + "\n\nid: bad\0id\n\n");
+    expect(second.frames).toEqual([{ event: null, id: "" }]);
+  });
+
+  it.each([
+    ["id: B", "B", "id:"],
+    ["id: B", "B", "id"],
+    ["id: B:C", "B:C", "id:"],
+  ])("reconnects with exact cursor %j and resets with %j (%j)", async (cursorLine, cursor, resetLine) => {
+    vi.useFakeTimers();
+    let connections = 0;
+    const ctx = makeCtx({ apiBaseUrl: "http://127.0.0.1:8642", apiKey: "secret-key", timeoutSec: 0, eventReconnectMs: 250 });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v1/runs")) return Response.json({ run_id: "cursor-run" });
+      if (url.endsWith("/events")) {
+        connections++;
+        if (connections === 1) return new Response(sseStream('id: A\ndata: {"delta":"a"}\n\n' + cursorLine + "\n\n"));
+        if (connections === 2) {
+          expect(new Headers(init?.headers).get("Last-Event-ID")).toBe(cursor);
+          return new Response(sseStream(resetLine + "\n\n"));
+        }
+        expect(init?.headers).not.toHaveProperty("Last-Event-ID");
+        return new Response(sseStream('event: run.completed\ndata: {"status":"completed"}\n\n'));
+      }
+      return Response.json({ status: connections >= 3 ? "completed" : "running" });
+    }));
+    const execution = execute(ctx);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect((await execution).exitCode).toBe(0);
+    expect(connections).toBe(3);
+    const eventLogs = vi.mocked(ctx.onLog).mock.calls.filter(([, line]) => line.includes("[hermes-gateway:event]"));
+    expect(eventLogs).toHaveLength(2);
+  });
+
+  it.each([" B", "\tB", "B:C ", "B\rC", "雪"])("fails closed before reconnecting with unrepresentable cursor %j", async (cursor) => {
+    vi.useFakeTimers();
+    // Exercise the real Fetch header boundary, not just a raw init object.
+    try {
+      expect(new Request("http://127.0.0.1/events", { headers: { "Last-Event-ID": cursor } }).headers.get("Last-Event-ID")).not.toBe(cursor);
+    } catch (err) { expect(err).toBeInstanceOf(TypeError); }
+    let connections = 0;
+    const ctx = makeCtx({ apiBaseUrl: "http://127.0.0.1:8642", apiKey: "secret-key", timeoutSec: 0, eventReconnectMs: 250 });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      if (request.url.endsWith("/v1/runs")) return Response.json({ run_id: "cursor-gap" });
+      if (request.url.endsWith("/events")) {
+        connections++;
+        return new Response(sseStream("id: " + cursor + "\n\n"));
+      }
+      return Response.json({ status: "completed", output: "retained" });
+    }));
+    const execution = execute(ctx);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await execution).toMatchObject({ exitCode: 1, errorCode: "hermes_gateway_event_gap", summary: "retained", resultJson: { event_gap: true } });
+    expect(connections).toBe(1);
+    expect(vi.mocked(ctx.onLog).mock.calls.some(([, line]) => line.includes("cannot survive HTTP header transport unchanged"))).toBe(true);
+  });
+
+  it("keeps a gateway terminal timeout secondary to an event gap", () => {
+    expect(mapFinalResultForTest({
+      terminal: { runId: "gap", status: "timeout", payload: { event_gap: true } },
+      outputChunks: [], sessionKey: null, strategy: "none",
+    })).toMatchObject({
+      errorCode: "hermes_gateway_event_gap", timedOut: false,
+      resultJson: { event_gap: true, timed_out: true },
+    });
+  });
+
+  it.each([true, false])("prioritizes gap after deadline only with verified termination (%s)", async (confirmed) => {
+    vi.useFakeTimers();
+    let stopped = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/v1/runs")) return Response.json({ run_id: "gap-run" });
+      if (url.endsWith("/events")) return new Response(sseStream('event: compatibility.gap\ndata: {"event_gap":true}\n\n'));
+      if (url.endsWith("/stop")) { stopped = true; return Response.json({ status: "stopping" }); }
+      return Response.json({ status: stopped && confirmed ? "cancelled" : "running", output: "retained" });
+    }));
+    const execution = execute(makeCtx({ apiBaseUrl: "http://127.0.0.1:8642", apiKey: "secret-key", timeoutSec: 0.01 }));
+    await vi.advanceTimersByTimeAsync(11_000);
+    expect(await execution).toMatchObject({
+      timedOut: false,
+      errorCode: confirmed ? "hermes_gateway_event_gap" : "hermes_gateway_stop_unconfirmed",
+      resultJson: { event_gap: true, timed_out: true, stop_confirmed: confirmed },
+    });
   });
 });

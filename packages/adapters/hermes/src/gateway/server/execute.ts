@@ -32,8 +32,9 @@ import { classifyTerminalFailure } from "./terminal-failure.js";
 type SessionKeyStrategy = "issue" | "agent" | "run" | "none";
 
 type SseFrame = {
+  id?: string;
   event: string | null;
-  data: string;
+  data?: string;
 };
 
 type HermesHttpError = Error & {
@@ -56,6 +57,8 @@ type ExecutionState = {
   runId: string;
   outputChunks: string[];
   lastEventName: string | null;
+  eventGap: boolean;
+  eventTerminalSeen: boolean;
   terminal: TerminalState | null;
   resolveTerminal: (state: TerminalState) => void;
   terminalPromise: Promise<TerminalState>;
@@ -158,6 +161,7 @@ const TERMINAL_STATUSES = new Set([
   "canceled",
   "stopped",
   "interrupted",
+  "timeout",
 ]);
 
 const FAILURE_STATUSES = new Set(["failed", "error"]);
@@ -509,16 +513,25 @@ export function parseSseFramesForTest(buffer: string): { frames: SseFrame[]; res
     const rawFrame = normalized.slice(offset, idx);
     offset = idx + 2;
     let event: string | null = null;
+    let id: string | undefined;
     const dataLines: string[] = [];
     for (const line of rawFrame.split("\n")) {
       if (!line || line.startsWith(":")) continue;
-      if (line.startsWith("event:")) {
-        event = line.slice("event:".length).trim();
-      } else if (line.startsWith("data:")) {
-        dataLines.push(line.slice("data:".length).trimStart());
+      const colon = line.indexOf(":");
+      const field = colon < 0 ? line : line.slice(0, colon);
+      let value = colon < 0 ? "" : line.slice(colon + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+      if (field === "event") {
+        event = value;
+      } else if (field === "id") {
+        if (!value.includes("\0")) id = value;
+      } else if (field === "data") {
+        dataLines.push(value);
       }
     }
-    if (dataLines.length > 0) frames.push({ event, data: dataLines.join("\n") });
+    if (dataLines.length > 0 || id !== undefined) {
+      frames.push({ event, ...(dataLines.length > 0 ? { data: dataLines.join("\n") } : {}), ...(id !== undefined ? { id } : {}) });
+    }
   }
   return { frames, rest: normalized.slice(offset) };
 }
@@ -532,6 +545,8 @@ function createExecutionState(runId: string): ExecutionState {
     runId,
     outputChunks: [],
     lastEventName: null,
+    eventGap: false,
+    eventTerminalSeen: false,
     terminal: null,
     resolveTerminal,
     terminalPromise,
@@ -569,10 +584,12 @@ async function handleEvent(
   frame: SseFrame,
   redactText: TextRedactor = sanitizeSensitiveText,
 ): Promise<void> {
+  if (frame.data === undefined) return;
   const parsed = parseJsonData(frame.data);
   const record = asRecord(parsed);
   const eventName = eventNameFromData(parsed, frame.event);
   state.lastEventName = eventName;
+  if (eventName === "compatibility.gap" || record?.event_gap === true) state.eventGap = true;
   const delta = asString(record?.delta, "") || asString(record?.text_delta, "");
   const sanitizedDelta = eventName === "message.delta" && delta ? redactText(delta) : null;
   const redacted = redactForLog(parsed, [], 0, redactText);
@@ -590,6 +607,7 @@ async function handleEvent(
 
   const status = extractStatus(parsed) ?? (eventName?.startsWith("run.") ? eventName.slice(4) : null);
   if (status && TERMINAL_STATUSES.has(status)) {
+    state.eventTerminalSeen = true;
     markTerminal(state, {
       runId: state.runId,
       status,
@@ -633,6 +651,7 @@ async function pollStatus(input: {
         headers: input.headers,
         signal: input.signal,
       });
+      if (asRecord(status)?.event_gap === true) input.state.eventGap = true;
       const normalized = extractStatus(status);
       if (normalized && TERMINAL_STATUSES.has(normalized)) {
         markTerminal(input.state, {
@@ -658,14 +677,29 @@ async function consumeEvents(input: {
   reconnectMs: number;
   redactText?: TextRedactor;
 }): Promise<void> {
+  let lastEventId: string | undefined;
   while (!input.signal.aborted && !input.state.terminal) {
+    // Fetch normalizes header whitespace and rejects some SSE-valid IDs. Never
+    // resume at a substituted opaque cursor: keep polling, but reject success.
+    if (lastEventId) {
+      let transportCursor: string | null = null;
+      try {
+        transportCursor = new Headers({ "Last-Event-ID": lastEventId }).get("Last-Event-ID");
+      } catch { /* An unrepresentable cursor is also an event gap. */ }
+      if (transportCursor !== lastEventId) {
+        input.state.eventGap = true;
+        await input.ctx.onLog("stderr", "[hermes-gateway] event cursor cannot survive HTTP header transport unchanged; event gap, falling back to polling\n");
+        return;
+      }
+    }
     try {
       const response = await fetch(apiUrl(input.baseUrl, `/v1/runs/${encodeURIComponent(input.state.runId)}/events`), {
         method: "GET",
-        headers: input.headers,
+        headers: { ...input.headers, ...(lastEventId ? { "Last-Event-ID": lastEventId } : {}) },
         signal: input.signal,
       });
       if (!response.ok) {
+        if (response.status === 409) input.state.eventGap = true;
         await input.ctx.onLog("stderr", `[hermes-gateway] event stream HTTP ${response.status}; falling back to polling\n`);
         await delay(input.reconnectMs, input.signal);
         continue;
@@ -685,6 +719,7 @@ async function consumeEvents(input: {
             const parsed = parseSseFramesForTest(`${buffer}\n\n`);
             buffer = parsed.rest;
             for (const frame of parsed.frames) {
+              if (frame.id !== undefined) lastEventId = frame.id;
               await handleEvent(input.ctx, input.state, frame, input.redactText);
               if (input.state.terminal) break;
             }
@@ -695,6 +730,7 @@ async function consumeEvents(input: {
         const parsed = parseSseFramesForTest(buffer);
         buffer = parsed.rest;
         for (const frame of parsed.frames) {
+          if (frame.id !== undefined) lastEventId = frame.id;
           await handleEvent(input.ctx, input.state, frame, input.redactText);
           if (input.state.terminal) break;
         }
@@ -751,6 +787,7 @@ function extractErrorMessage(value: unknown): string | null {
 }
 
 function terminalResultCode(status: string): { exitCode: number; signal: string | null; errorCode: string | null } {
+  if (status === "timeout") return { exitCode: 1, signal: null, errorCode: "hermes_gateway_timeout" };
   if (status === "completed") return { exitCode: 0, signal: null, errorCode: null };
   if (FAILURE_STATUSES.has(status)) return { exitCode: 1, signal: null, errorCode: "hermes_gateway_run_failed" };
   if (CANCELLED_STATUSES.has(status)) return { exitCode: 1, signal: "SIGTERM", errorCode: "hermes_gateway_cancelled" };
@@ -762,6 +799,7 @@ export function mapFinalResultForTest(input: {
   outputChunks: string[];
   sessionKey: string | null;
   strategy: SessionKeyStrategy;
+  eventGap?: boolean;
   redactText?: TextRedactor;
 }): AdapterExecutionResult {
   const redactText = input.redactText ?? sanitizeSensitiveText;
@@ -771,7 +809,10 @@ export function mapFinalResultForTest(input: {
   );
   const sessionId = extractSessionId(payload) ?? input.sessionKey;
   const sessionDisplayId = sessionId ? redactText(sessionId) : null;
-  const mapped = terminalResultCode(input.terminal.status);
+  const eventGap = input.eventGap === true || payload.event_gap === true;
+  const mapped = eventGap
+    ? { exitCode: 1, signal: null, errorCode: "hermes_gateway_event_gap" }
+    : terminalResultCode(input.terminal.status);
   const usage = parseUsage(payload);
   const costUsd = parseCostUsd(payload);
   const rawErrorMessage = mapped.errorCode
@@ -787,7 +828,7 @@ export function mapFinalResultForTest(input: {
   return {
     exitCode: mapped.exitCode,
     signal: effectiveSignal,
-    timedOut: false,
+    timedOut: !eventGap && input.terminal.status === "timeout",
     provider: "hermes_gateway",
     model: extractModel(payload),
     ...(effectiveErrorCode ? { errorCode: effectiveErrorCode } : {}),
@@ -807,6 +848,7 @@ export function mapFinalResultForTest(input: {
     resultJson: {
       run_id: input.terminal.runId,
       status: resultStatus,
+      event_gap: eventGap,
       ...(terminalClassification.gatewayShutdown ? { gateway_status: input.terminal.status } : {}),
       session_id: sessionDisplayId,
       last_event: input.terminal.eventName ?? null,
@@ -917,6 +959,24 @@ function errorResult(err: unknown, baseUrl: URL, redactText: TextRedactor = sani
 }
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+  const proof = { dispatched: false, terminal: false };
+  const result = await executeGateway(ctx, proof);
+  if (!ctx.signal?.aborted) return result;
+  const confirmed = !proof.dispatched || proof.terminal;
+  return {
+    ...result,
+    resultJson: {
+      ...result.resultJson,
+      stop_confirmed: confirmed,
+      executionCancellation: { state: confirmed ? "acknowledged" : "requested" },
+    },
+  };
+}
+
+async function executeGateway(
+  ctx: AdapterExecutionContext,
+  proof: { dispatched: boolean; terminal: boolean },
+): Promise<AdapterExecutionResult> {
   const apiBaseUrlValue = asString(ctx.config.apiBaseUrl ?? ctx.config.url, "").trim();
   if (!apiBaseUrlValue) {
     return {
@@ -1020,7 +1080,26 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     // This adapter has no local child process, so crossing into the first
     // remote create request is its dispatch boundary. Report it before the
     // request can block so continuation gates may release their issue lock.
+    const readiness = await new Promise<"ready" | "timeout" | "cancelled">((resolve) => {
+      let settled = false;
+      const finish = (value: "ready" | "timeout" | "cancelled") => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        ctx.signal?.removeEventListener("abort", onReadinessCancel);
+        resolve(value);
+      };
+      const onReadinessCancel = () => finish("cancelled");
+      const timer = setTimeout(() => finish("timeout"), 30_000);
+      if (ctx.signal?.aborted) finish("cancelled");
+      else ctx.signal?.addEventListener("abort", onReadinessCancel, { once: true });
+      Promise.resolve().then(() => ctx.onCancellationReady?.()).then(() => finish("ready"), () => finish("timeout"));
+    });
+    if (readiness === "cancelled") return { exitCode: 1, signal: "SIGTERM", timedOut: false, errorCode: "hermes_gateway_cancelled", errorMessage: "Hermes gateway run cancelled by operator." };
+    if (readiness === "timeout") return { exitCode: 1, signal: null, timedOut: true, errorCode: "hermes_gateway_readiness_timeout", errorMessage: "Cancellation readiness deadline exceeded before provider dispatch.", resultJson: { status: "timeout", dispatched: false } };
+    if (ctx.signal?.aborted) return { exitCode: 1, signal: "SIGTERM", timedOut: false, errorCode: "hermes_gateway_cancelled", errorMessage: "Hermes gateway run cancelled by operator." };
     ctx.onDispatch?.();
+    proof.dispatched = true;
     const created = await fetchJson(createRunUrl, {
       method: "POST",
       headers: runHeaders,
@@ -1045,6 +1124,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   const state = createExecutionState(runId);
   const controller = new AbortController();
+  let resolveCancelled!: () => void;
+  const cancellationPromise = new Promise<"cancelled">((resolve) => { resolveCancelled = () => resolve("cancelled"); });
+  const onCancel = () => { controller.abort(); resolveCancelled(); };
+  if (ctx.signal?.aborted) onCancel();
+  else ctx.signal?.addEventListener("abort", onCancel, { once: true });
   void consumeEvents({
     ctx,
     baseUrl,
@@ -1070,13 +1154,24 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     timeoutTimer = setTimeout(() => resolve("timeout"), timeoutMs);
   });
 
-  const outcome = await Promise.race([state.terminalPromise, timeoutPromise]);
+  const outcome = await Promise.race([state.terminalPromise, timeoutPromise, cancellationPromise]);
   if (timeoutTimer) clearTimeout(timeoutTimer);
+  ctx.signal?.removeEventListener("abort", onCancel);
   controller.abort();
+  if (outcome !== "timeout" && outcome !== "cancelled") proof.terminal = true;
+  if (outcome === "cancelled") {
+    await stopRun({ ctx, baseUrl, headers: eventHeaders, runId, redactText });
+    const finalStatus = await fetchFinalStatus({ baseUrl, headers: eventHeaders, runId, deadlineMs: STOP_GRACE_MS });
+    proof.terminal = finalStatus !== null;
+    if (!finalStatus) return { exitCode: 1, signal: "SIGTERM", timedOut: false, errorCode: "hermes_gateway_stop_unconfirmed", errorMessage: "Stop requested but remote termination is unconfirmed; do not redispatch.", resultJson: { run_id: runId, stop_confirmed: false } };
+    const mapped = mapFinalResultForTest({ terminal: { runId, status: extractStatus(finalStatus) ?? "cancelled", payload: finalStatus, eventName: state.lastEventName }, outputChunks: state.outputChunks, sessionKey, strategy, eventGap: state.eventGap, redactText });
+    return { ...mapped, exitCode: 1, signal: "SIGTERM", timedOut: false, errorCode: "hermes_gateway_cancelled", errorMessage: "Hermes gateway run cancelled by operator.", resultJson: { ...mapped.resultJson, stop_confirmed: true, final_status: redactForLog(finalStatus, [], 0, redactText) } };
+  }
 
   if (outcome === "timeout") {
     await stopRun({ ctx, baseUrl, headers: eventHeaders, runId, redactText });
     const finalStatus = await fetchFinalStatus({ baseUrl, headers: eventHeaders, runId, deadlineMs: STOP_GRACE_MS });
+    proof.terminal = finalStatus !== null;
     return {
       exitCode: 1,
       signal: null,
@@ -1087,6 +1182,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       resultJson: {
         run_id: runId,
         status: extractStatus(finalStatus) ?? "timeout",
+        event_gap: state.eventGap || finalStatus?.event_gap === true,
+        timed_out: true,
         last_event: state.lastEventName,
         final_status: redactForLog(finalStatus, [], 0, redactText),
       },
@@ -1101,6 +1198,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   return mapFinalResultForTest({
     terminal: outcome,
     outputChunks: state.outputChunks,
+    eventGap: state.eventGap || !state.eventTerminalSeen,
     sessionKey,
     strategy,
     redactText,
