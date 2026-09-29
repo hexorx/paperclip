@@ -940,6 +940,24 @@ function errorResult(err: unknown, baseUrl: URL, redactText: TextRedactor = sani
 }
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+  const proof = { dispatched: false, terminal: false };
+  const result = await executeGateway(ctx, proof);
+  if (!ctx.signal?.aborted) return result;
+  const confirmed = !proof.dispatched || proof.terminal;
+  return {
+    ...result,
+    resultJson: {
+      ...result.resultJson,
+      stop_confirmed: confirmed,
+      executionCancellation: { state: confirmed ? "acknowledged" : "requested" },
+    },
+  };
+}
+
+async function executeGateway(
+  ctx: AdapterExecutionContext,
+  proof: { dispatched: boolean; terminal: boolean },
+): Promise<AdapterExecutionResult> {
   const apiBaseUrlValue = asString(ctx.config.apiBaseUrl ?? ctx.config.url, "").trim();
   if (!apiBaseUrlValue) {
     return {
@@ -1043,7 +1061,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     // This adapter has no local child process, so crossing into the first
     // remote create request is its dispatch boundary. Report it before the
     // request can block so continuation gates may release their issue lock.
+    await ctx.onCancellationReady?.();
+    if (ctx.signal?.aborted) return { exitCode: 1, signal: "SIGTERM", timedOut: false, errorCode: "hermes_gateway_cancelled", errorMessage: "Hermes gateway run cancelled by operator." };
     ctx.onDispatch?.();
+    proof.dispatched = true;
     const created = await fetchJson(createRunUrl, {
       method: "POST",
       headers: runHeaders,
@@ -1068,6 +1089,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   const state = createExecutionState(runId);
   const controller = new AbortController();
+  let resolveCancelled!: () => void;
+  const cancellationPromise = new Promise<"cancelled">((resolve) => { resolveCancelled = () => resolve("cancelled"); });
+  const onCancel = () => { controller.abort(); resolveCancelled(); };
+  if (ctx.signal?.aborted) onCancel();
+  else ctx.signal?.addEventListener("abort", onCancel, { once: true });
   void consumeEvents({
     ctx,
     baseUrl,
@@ -1093,13 +1119,24 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     timeoutTimer = setTimeout(() => resolve("timeout"), timeoutMs);
   });
 
-  const outcome = await Promise.race([state.terminalPromise, timeoutPromise]);
+  const outcome = await Promise.race([state.terminalPromise, timeoutPromise, cancellationPromise]);
   if (timeoutTimer) clearTimeout(timeoutTimer);
+  ctx.signal?.removeEventListener("abort", onCancel);
   controller.abort();
+  if (outcome !== "timeout" && outcome !== "cancelled") proof.terminal = true;
+  if (outcome === "cancelled") {
+    await stopRun({ ctx, baseUrl, headers: eventHeaders, runId, redactText });
+    const finalStatus = await fetchFinalStatus({ baseUrl, headers: eventHeaders, runId, deadlineMs: STOP_GRACE_MS });
+    proof.terminal = finalStatus !== null;
+    if (!finalStatus) return { exitCode: 1, signal: "SIGTERM", timedOut: false, errorCode: "hermes_gateway_stop_unconfirmed", errorMessage: "Stop requested but remote termination is unconfirmed; do not redispatch.", resultJson: { run_id: runId, stop_confirmed: false } };
+    const mapped = mapFinalResultForTest({ terminal: { runId, status: extractStatus(finalStatus) ?? "cancelled", payload: finalStatus, eventName: state.lastEventName }, outputChunks: state.outputChunks, sessionKey, strategy, eventGap: state.eventGap, redactText });
+    return { ...mapped, exitCode: 1, signal: "SIGTERM", timedOut: false, errorCode: "hermes_gateway_cancelled", errorMessage: "Hermes gateway run cancelled by operator.", resultJson: { ...mapped.resultJson, stop_confirmed: true, final_status: redactForLog(finalStatus, [], 0, redactText) } };
+  }
 
   if (outcome === "timeout") {
     await stopRun({ ctx, baseUrl, headers: eventHeaders, runId, redactText });
     const finalStatus = await fetchFinalStatus({ baseUrl, headers: eventHeaders, runId, deadlineMs: STOP_GRACE_MS });
+    proof.terminal = finalStatus !== null;
     return {
       exitCode: 1,
       signal: null,
