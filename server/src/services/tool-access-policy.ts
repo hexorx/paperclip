@@ -911,7 +911,12 @@ function scopeAllowsTool(scope: Record<string, unknown> | null, ctx: ToolAccessC
   if (Object.hasOwn(scope, "allow")) {
     const values = typeof allow === "string" ? [allow] : allow;
     if (!Array.isArray(values) || values.length === 0 ||
-        !values.every((value) => typeof value === "string" && value.trim().length > 0)) return false;
+        !values.every((value) => {
+          if (typeof value !== "string") return false;
+          const separator = value.indexOf(":");
+          return separator > 0 && ["tool", "connection", "application"].includes(value.slice(0, separator)) &&
+            value.slice(separator + 1).trim().length > 0;
+        })) return false;
     if (!values.includes(`tool:${ctx.toolName}`) &&
         !(ctx.upstreamToolName && values.includes(`tool:${ctx.upstreamToolName}`)) &&
         !(ctx.connectionId && values.includes(`connection:${ctx.connectionId}`)) &&
