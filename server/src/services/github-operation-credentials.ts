@@ -21,6 +21,7 @@ import { connectionGrantCredentialRef } from "./connection-credentials.js";
 import { isGitHubDotCom } from "./github-fetch.js";
 import { captureRunCompletionIdentity, captureRunIdentity, type RunIdentityContext } from "./run-identity.js";
 import {
+  allowsStandingGitHubDelegation,
   buildGitAuthInvocation,
   resolveManagedGitHubCredential,
 } from "./git-credentials.js";
@@ -676,7 +677,7 @@ async function resolveCapturedGitHubCredentials(
       {
         agentId: run.agentId,
         heartbeatRunId: run.id,
-        allowStandingDelegation: false,
+        allowStandingDelegation: allowsStandingGitHubDelegation(run.agentId),
         responsibleUserId:
           context?.cause === "company_default"
             ? null
