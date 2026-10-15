@@ -31,7 +31,7 @@ import {
 } from "../plugin-runner-ai-connection.js";
 import { prepareConnectionInstructionDelivery } from "../connection-instructions.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments } from "../connector-runtime.js";
-import { resolveManagedGitHubIdentitySelection } from "../git-credentials.js";
+import { allowsStandingGitHubDelegation, resolveManagedGitHubIdentitySelection } from "../git-credentials.js";
 import { resolveAssignedConnectionInstructionsForRun, resolveMcpConnectionSkillsForRun } from "../native-runtime/assigned-mcp-tools.js";
 import { applyMcpConnectionSkills } from "../mcp-skill-runtime.js";
 import { recordFailedSkillPreparation, type NativeRunHistoricalSpan } from "../native-runtime/native-run-trace.js";
@@ -197,7 +197,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       actor: skillActor,
     })),
     time("configuration_github_identity", () => resolveManagedGitHubIdentitySelection(db, agent.companyId, {
-      agentId: agent.id, responsibleUserId, allowStandingDelegation: false,
+      agentId: agent.id, responsibleUserId, allowStandingDelegation: allowsStandingGitHubDelegation(agent.id),
     })),
   ]);
   if (mentionedSkills.status === "rejected") throw mentionedSkills.reason;

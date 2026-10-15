@@ -6,6 +6,8 @@ import { describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import {
   DEFAULT_GITHUB_TOKEN_SECRET_NAMES,
+  GITHUB_STANDING_DELEGATION_AGENT_IDS_ENV,
+  allowsStandingGitHubDelegation,
   GIT_CREDENTIAL_TOKEN_ENV_KEY,
   buildGitAuthInvocation,
   createGitRemoteAuthProvider,
@@ -395,6 +397,22 @@ describe("describeGitAuthFailure", () => {
       error: "fatal: destination path '/x/y' already exists and is not an empty directory.",
       used: { source: "company_secret", secretName: "GH_TOKEN" },
     })).toBeNull();
+  });
+});
+
+describe("allowsStandingGitHubDelegation", () => {
+  it("is off when the allowlist is unset or empty", () => {
+    expect(allowsStandingGitHubDelegation("agent-codi", {})).toBe(false);
+    expect(allowsStandingGitHubDelegation("agent-codi", { [GITHUB_STANDING_DELEGATION_AGENT_IDS_ENV]: " , " })).toBe(false);
+  });
+
+  it("allows only agents named in the allowlist", () => {
+    const env = { [GITHUB_STANDING_DELEGATION_AGENT_IDS_ENV]: " agent-codi , agent-other " };
+    expect(allowsStandingGitHubDelegation("agent-codi", env)).toBe(true);
+    expect(allowsStandingGitHubDelegation("agent-other", env)).toBe(true);
+    expect(allowsStandingGitHubDelegation("agent-opi", env)).toBe(false);
+    expect(allowsStandingGitHubDelegation(null, env)).toBe(false);
+    expect(allowsStandingGitHubDelegation("", env)).toBe(false);
   });
 });
 

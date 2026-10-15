@@ -72,7 +72,7 @@ import { runIdentityContexts } from "@paperclipai/db";
 import { executeSpekoVoiceTool, spekoToolsForSession } from "./voice/speko-agent-tools.js";
 import { captureRunIdentity } from "./run-identity.js";
 import { emitAggregatorAppRequestsFromToolCall, emitConnectionInvoked } from "./connector-telemetry.js";
-import { resolveManagedGitHubIdentitySelection } from "./git-credentials.js";
+import { allowsStandingGitHubDelegation, resolveManagedGitHubIdentitySelection } from "./git-credentials.js";
 import { extractRemoteMcpPending } from "./remote-mcp-pending.js";
 import {
   backgroundPollDelayMs,
@@ -3644,7 +3644,7 @@ export function createToolGatewayService(
           {
             agentId: session.agentId,
             responsibleUserId: session.createdByUserId ?? session.responsibleUserId,
-            allowStandingDelegation: false,
+            allowStandingDelegation: allowsStandingGitHubDelegation(session.agentId),
           },
         );
         if (!selected.grant)
@@ -3705,7 +3705,7 @@ export function createToolGatewayService(
               {
                 agentId: session.agentId,
                 responsibleUserId: session.createdByUserId ?? session.responsibleUserId,
-                allowStandingDelegation: false,
+                allowStandingDelegation: allowsStandingGitHubDelegation(session.agentId),
                 excludeGrantId: original.id,
               },
             );
@@ -5500,7 +5500,7 @@ export function createToolGatewayService(
         : await resolveManagedGitHubIdentitySelection(db, session.companyId, {
             agentId: session.agentId,
             responsibleUserId: session.createdByUserId ?? session.responsibleUserId,
-            allowStandingDelegation: false,
+            allowStandingDelegation: allowsStandingGitHubDelegation(session.agentId),
           });
       if (!selected.grant || selected.grant.connectionId !== connection.id) {
         throw new ToolGatewayHttpError(
