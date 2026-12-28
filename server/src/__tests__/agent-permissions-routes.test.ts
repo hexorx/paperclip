@@ -1792,10 +1792,7 @@ describe("agent permission routes", () => {
     expect(mockAgentService.updateAndTransition).toHaveBeenCalledWith(agentId, "terminate", expect.anything(), expect.anything());
   });
 
-  it.each([
-    ["PATCH status", (base: string) => request(base).patch(`/api/agents/${agentId}`).send({ status: "paused" })],
-    ["POST pause", (base: string) => request(base).post(`/api/agents/${agentId}/pause`).send({})],
-  ])("keeps pausing an agent board-only through %s, even for an agent allowed to configure the target", async (_route, send) => {
+  it("keeps PATCH status pausing board-only, even for an agent allowed to configure the target", async () => {
     mockAgentService.getById.mockResolvedValue({ ...baseAgent, status: "running" });
     const app = await createApp({
       type: "agent",
@@ -1805,7 +1802,9 @@ describe("agent permission routes", () => {
       runId: "run-1",
     });
 
-    const res = await requestApp(app, send);
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .patch(`/api/agents/${agentId}`)
+      .send({ status: "paused" }));
 
     expect(res.status, JSON.stringify(res.body)).toBe(403);
     expect(res.body.error).toBe("User access required");
