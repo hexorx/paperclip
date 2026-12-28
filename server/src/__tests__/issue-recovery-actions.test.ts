@@ -23,6 +23,7 @@ import {
   environmentLeases,
   environments,
   heartbeatRuns,
+  heartbeatRunEvents,
   issueComments,
   issueInboxArchives,
   issueRecoveryActions,
@@ -203,6 +204,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     await db.delete(environmentLeases);
     await db.delete(activityLog);
     await db.delete(costEvents);
+    await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(environments);
@@ -2224,7 +2226,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     const failedRunId = randomUUID(), agentRunId = randomUUID();
     await seedHeartbeatRun({ companyId: fixture.companyId, agentId: fixture.coderId, runId: failedRunId,
       issueId: fixture.sourceIssueId, status: "failed" });
-    await seedHeartbeatRun({ companyId: fixture.companyId, agentId: fixture.coderId, runId: agentRunId });
+    await seedHeartbeatRun({ companyId: fixture.companyId, agentId: fixture.coderId, runId: agentRunId,
+      issueId: fixture.sourceIssueId });
     await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, fixture.sourceIssueId));
     const [hold] = await db.insert(issueRecoveryActions).values({
       companyId: fixture.companyId, sourceIssueId: fixture.sourceIssueId, kind: "active_run_watchdog",
@@ -2235,7 +2238,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     }).returning();
     const agent = createApp({ type: "agent", source: "agent_jwt", companyId: fixture.companyId,
       agentId: fixture.coderId, runId: agentRunId });
-    return { ...fixture, hold: hold!, agent };
+    return { ...fixture, agentRunId, hold: hold!, agent };
   }
 
   async function seedLiveOwnerRun(f: Awaited<ReturnType<typeof seedHeldBlockedTask>>) {
@@ -2248,22 +2251,22 @@ describeEmbeddedPostgres("issue recovery actions", () => {
 
   it.each([
     ["status change", (f: Awaited<ReturnType<typeof seedHeldBlockedTask>>) =>
-      request(f.agent).patch(`/api/issues/${f.sourceIssueId}`).send({ status: "in_progress" })],
+      request(f.agent).patch(`/api/issues/${f.sourceIssueId}`).set("X-Paperclip-Run-Id", f.agentRunId).send({ status: "in_progress" })],
     ["reopen", (f: Awaited<ReturnType<typeof seedHeldBlockedTask>>) =>
-      request(f.agent).patch(`/api/issues/${f.sourceIssueId}`).send({ reopen: true, comment: "Reopening the case." })],
+      request(f.agent).patch(`/api/issues/${f.sourceIssueId}`).set("X-Paperclip-Run-Id", f.agentRunId).send({ reopen: true, comment: "Reopening the case." })],
     ["resume comment", (f: Awaited<ReturnType<typeof seedHeldBlockedTask>>) =>
-      request(f.agent).post(`/api/issues/${f.sourceIssueId}/comments`).send({ body: "Continuing the case.", resume: true })],
+      request(f.agent).post(`/api/issues/${f.sourceIssueId}/comments`).set("X-Paperclip-Run-Id", f.agentRunId).send({ body: "Continuing the case.", resume: true })],
     ["checkout", (f: Awaited<ReturnType<typeof seedHeldBlockedTask>>) =>
-      request(f.agent).post(`/api/issues/${f.sourceIssueId}/checkout`).send({ agentId: f.coderId, expectedStatuses: ["blocked"] })],
+      request(f.agent).post(`/api/issues/${f.sourceIssueId}/checkout`).set("X-Paperclip-Run-Id", f.agentRunId).send({ agentId: f.coderId, expectedStatuses: ["blocked"] })],
     ["completion that its review stage hands to a reviewer", async (f: Awaited<ReturnType<typeof seedHeldBlockedTask>>) => {
       await db.update(issues).set({ executionPolicy: { mode: "normal", commentRequired: false,
         stages: [{ id: randomUUID(), type: "review", participants: [{ type: "agent", agentId: f.managerId }] }] } })
         .where(eq(issues.id, f.sourceIssueId));
-      return request(f.agent).patch(`/api/issues/${f.sourceIssueId}`).send({ status: "done" });
+      return request(f.agent).patch(`/api/issues/${f.sourceIssueId}`).set("X-Paperclip-Run-Id", f.agentRunId).send({ status: "done" });
     }],
     ["status change while a live previous run also owns the task", async (f: Awaited<ReturnType<typeof seedHeldBlockedTask>>) => {
       await seedLiveOwnerRun(f);
-      return request(f.agent).patch(`/api/issues/${f.sourceIssueId}`).send({ status: "todo" });
+      return request(f.agent).patch(`/api/issues/${f.sourceIssueId}`).set("X-Paperclip-Run-Id", f.agentRunId).send({ status: "todo" });
     }],
   ])("keeps a task blocked behind a no-replay hold when its agent tries a %s", async (_entry, send) => {
     const f = await seedHeldBlockedTask();
@@ -2275,11 +2278,11 @@ describeEmbeddedPostgres("issue recovery actions", () => {
 
   it("lets the agent close a held task, or move it on once the hold no longer blocks replay", async () => {
     const closed = await seedHeldBlockedTask();
-    await request(closed.agent).patch(`/api/issues/${closed.sourceIssueId}`).send({ status: "cancelled" }).expect(200);
+    await request(closed.agent).patch(`/api/issues/${closed.sourceIssueId}`).set("X-Paperclip-Run-Id", closed.agentRunId).send({ status: "cancelled" }).expect(200);
     const released = await seedHeldBlockedTask();
     await db.update(issueRecoveryActions).set({ evidence: { runId: released.hold.evidence.runId } })
       .where(eq(issueRecoveryActions.id, released.hold.id));
-    await request(released.agent).patch(`/api/issues/${released.sourceIssueId}`).send({ status: "todo" }).expect(200);
+    await request(released.agent).patch(`/api/issues/${released.sourceIssueId}`).set("X-Paperclip-Run-Id", released.agentRunId).send({ status: "todo" }).expect(200);
     expect((await db.select().from(issues).where(eq(issues.id, released.sourceIssueId)))[0]!.status).toBe("todo");
   });
 
@@ -2287,7 +2290,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     const f = await seedHeldBlockedTask();
     await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.hold.id));
     await seedLiveOwnerRun(f);
-    await request(f.agent).patch(`/api/issues/${f.sourceIssueId}`).send({ status: "todo" }).expect(200);
+    await request(f.agent).patch(`/api/issues/${f.sourceIssueId}`).set("X-Paperclip-Run-Id", f.agentRunId).send({ status: "todo" }).expect(200);
     await vi.waitFor(async () => {
       const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
       expect(wakes).toEqual(expect.arrayContaining([expect.objectContaining({

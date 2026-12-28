@@ -36,7 +36,7 @@ import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.
   const input = { body: "## Morning review\n\nThree PRs need your review.", idempotencyKey: "morning-pr-digest" };
   const send = (f: Fixture, value: unknown = input) => sendAgentChatMessage(server.db, f, value);
   const httpSend = (f: Fixture, value: unknown = input, keyScope: AgentApiKeyScope = { kind: "standard" }, authorizingUserId?: string) => fetch(`${server.apiUrl}/api/agents/me/chat/messages`, {
-    method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${createLocalAgentJwt(f.agentId, f.companyId, "paperclip_runner", f.runId, f.responsibleUserId, keyScope, authorizingUserId)}` },
+    method: "POST", headers: { "Content-Type": "application/json", "X-Paperclip-Run-Id": f.runId, Authorization: `Bearer ${createLocalAgentJwt(f.agentId, f.companyId, "paperclip_runner", f.runId, f.responsibleUserId, keyScope, authorizingUserId)}` },
     body: JSON.stringify(value),
   });
   const apiKey = async (f: Fixture, scopeConfig: AgentApiKeyScope = { kind: "standard" }) => {
@@ -387,7 +387,8 @@ import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.
     expect(b!.conversationId).not.toBe(a!.conversationId);
     const [agent] = await server.db.insert(agents).values({ companyId: f.companyId, name: "Second agent", status: "active", adapterType: "process" }).returning();
     const runId = randomUUID();
-    await server.db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: agent.id, status: "running", issueId: f.issueId, responsibleUserId: userId });
+    await server.db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: agent.id, status: "running",
+      contextSnapshot: { issueId: f.issueId }, responsibleUserId: userId });
     await server.db.update(issues).set({ assigneeAgentId: agent.id, executionRunId: runId }).where(eq(issues.id, f.issueId));
     const c = await send({ ...f, agentId: agent.id, runId });
     expect(new Set([a!.conversationId, b!.conversationId, c!.conversationId]).size).toBe(3);
