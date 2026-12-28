@@ -208,7 +208,10 @@ describe("cross-issue influence limit rollout", () => {
     // write it makes is cross-issue by definition. The persisted run row is
     // still the attribution anchor, so the write spends the cap rather than
     // failing as run-less.
-    const fake = counterDb(0, { contextSnapshot: {} });
+    const fake = counterDb(0, {
+      contextSnapshot: {}, invocationSource: "timer", triggerDetail: "system",
+      status: "running", wakeupRequestId: "wake-1",
+    }, true);
 
     await expect(observeCrossIssueInfluence(fake.db as never, {
       companyId: "22222222-2222-4222-8222-222222222222",
@@ -226,7 +229,10 @@ describe("cross-issue influence limit rollout", () => {
   });
 
   it("still caps an unscoped run once its budget is spent", async () => {
-    const fake = counterDb(CROSS_ISSUE_INFLUENCE_LIMIT, { contextSnapshot: {} });
+    const fake = counterDb(CROSS_ISSUE_INFLUENCE_LIMIT, {
+      contextSnapshot: {}, invocationSource: "timer", triggerDetail: "system",
+      status: "running", wakeupRequestId: "wake-1",
+    }, true);
 
     await expect(observeCrossIssueInfluence(fake.db as never, {
       companyId: "22222222-2222-4222-8222-222222222222",

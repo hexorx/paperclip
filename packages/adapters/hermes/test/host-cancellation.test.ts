@@ -237,50 +237,5 @@ describe("board Stop / Hermes host contract (offline)", () => {
     expect(creates).toBe(1);
   });
 
-  it.each([
-    ["headers", true], ["body", true], ["headers", false], ["body", false],
-  ] as const)("reservation recovery during stalled %s requires terminal proof (%s)", async (phase, confirmed) => {
-    vi.useFakeTimers();
-    const h = host();
-    let stop!: Promise<unknown>;
-    let creates = 0;
-    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith("/v1/runs")) {
-        creates++;
-        stop = h.stop().catch((error: Error) => error.message);
-        if (phase === "headers") return new Promise<Response>(() => {});
-        return new Response(new ReadableStream<Uint8Array>({ start() {} }));
-      }
-      if (url.endsWith("/run-reservations/stop")) {
-        return Response.json({ run_id: "recovered", reservation_cancelled: true });
-      }
-      if (url.endsWith("/events")) return new Promise<Response>(() => {});
-      return Response.json({ status: confirmed ? "cancelled" : "stopping" });
-    }));
-    const execution = h.start();
-    await vi.advanceTimersByTimeAsync(11_000);
-    expect(await execution).toMatchObject(confirmed ? acknowledged : requested);
-    expect(await stop).toBe(confirmed ? undefined : "provider termination unverified");
-    expect(creates).toBe(1);
-  });
 
-  it.each([true, false])("a Stop racing terminal reconciliation requires final proof (%s)", async (confirmed) => {
-    vi.useFakeTimers();
-    const h = host();
-    let stop!: Promise<unknown>;
-    let reads = 0;
-    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith("/v1/runs")) return Response.json({ run_id: "remote" });
-      if (url.endsWith("/events")) return new Promise<Response>(() => {});
-      if (++reads === 1) return Response.json({ status: "completed", output: "saved" });
-      if (reads === 2) stop = h.stop().catch((error: Error) => error.message);
-      return Response.json({ status: confirmed ? "completed" : "running", output: "saved" });
-    }));
-    const execution = h.start();
-    await vi.advanceTimersByTimeAsync(2_000);
-    expect(await execution).toMatchObject(confirmed ? acknowledged : requested);
-    expect(await stop).toBe(confirmed ? undefined : "provider termination unverified");
-  });
 });

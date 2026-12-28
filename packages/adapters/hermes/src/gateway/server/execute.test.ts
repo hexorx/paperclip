@@ -336,7 +336,10 @@ describe("execute", () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/v1/runs")) {
-        return new Response(JSON.stringify({ run_id: "run-hermes-1", status: "completed", output: "done" }), { status: 200 });
+        return new Response(JSON.stringify({ run_id: "run-hermes-1", status: "started" }), { status: 200 });
+      }
+      if (url.endsWith("/events")) {
+        return new Response(sseStream('event: run.completed\ndata: {"status":"completed","output":"done"}\n\n'));
       }
       return new Response(JSON.stringify({ status: "completed", output: "done" }), { status: 200 });
     });
@@ -890,7 +893,7 @@ describe("gateway connection failure reporting", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     const result = await execute(makeCtx({ ...config, timeoutSec: 0.3, pollIntervalMs: 250, eventReconnectMs: 250 }));
-    expect(result).toMatchObject({ timedOut: true, errorCode: "hermes_gateway_timeout" });
+    expect(result).toMatchObject({ timedOut: false, errorCode: "hermes_gateway_stop_unconfirmed", resultJson: { stop_confirmed: false, timed_out: true } });
     expect(result.executionRecovery).toBeUndefined();
     expect(result.resultJson?.run_id).toBe("run-accepted");
   });
@@ -1022,7 +1025,7 @@ describe("gateway connection failure reporting", () => {
     vi.stubGlobal("fetch", fetchMock);
     const ctx = makeCtx({ ...config, timeoutSec: 0.3, pollIntervalMs: 250, eventReconnectMs: 250 });
     const result = await execute(ctx);
-    expect(result).toMatchObject({ timedOut: true, errorCode: "hermes_gateway_timeout" });
+    expect(result).toMatchObject({ timedOut: false, errorCode: "hermes_gateway_stop_unconfirmed", resultJson: { stop_confirmed: false, timed_out: true } });
     expect(result.resultJson?.connectionFailure).toBeUndefined();
     expect(result.resultJson?.run_id).toBe("run-accepted");
     expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/stop"))).toBe(true);

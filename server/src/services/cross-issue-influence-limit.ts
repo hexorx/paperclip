@@ -124,7 +124,7 @@ export async function observeCrossIssueInfluence(
     // rejecting these writes as run-less left live heartbeat runs unable to
     // comment or update any task at all.
     const sourceIssueId = readRunSourceIssueId(run.contextSnapshot);
-if (!sourceIssueId) {
+    if (!sourceIssueId) {
       // Only a company/agent/run-bound system scheduler receipt grants taskless timer scope.
       if (
         run.invocationSource !== "timer" || run.triggerDetail !== "system" ||
@@ -150,8 +150,7 @@ if (!sourceIssueId) {
     if (sourceIssueId && (
       sourceIssueId === input.targetIssueId ||
       (input.targetIssueIdentifier && sourceIssueId.toUpperCase() === input.targetIssueIdentifier.toUpperCase())
-    ))
-    ) {
+    )) {
       return null;
     }
 

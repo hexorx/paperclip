@@ -5787,7 +5787,7 @@ export function agentRoutes(
     if (requestedStatus === "terminated") await assertBoardCanTerminateAgent(req, existing);
     if (requestedStatus === "paused") assertBoard(req);
     if (requestedStatus === "idle") {
-      await assertCanResumeAgent(req, existing);
+      await assertCanPauseOrResumeAgent(req, existing);
       if (existing.orgChainHealth?.status === "invalid_org_chain") {
         throw conflict(existing.orgChainHealth.repairGuidance ?? "Repair this agent's reporting chain before resuming it");
       }

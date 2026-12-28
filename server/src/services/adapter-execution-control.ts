@@ -6,10 +6,17 @@ export function createAdapterExecutionControl() {
   const controller = new AbortController();
   const phases = createAdapterExecutionPhaseTracker();
   let finish!: () => void;
+  let finished = false;
   const settled = new Promise<void>((resolve) => {
     finish = resolve;
   });
-  return { controller, settled, phases, finish: () => { phases.finish(); finish(); } };
+  return {
+    controller,
+    settled,
+    phases,
+    get finished() { return finished; },
+    finish: () => { finished = true; phases.finish(); finish(); },
+  };
 }
 
 export const adapterExecutionControls = new Map<
