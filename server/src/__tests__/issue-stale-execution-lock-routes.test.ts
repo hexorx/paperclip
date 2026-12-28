@@ -602,6 +602,7 @@ describeEmbeddedPostgres("stale issue execution lock routes", () => {
       status: "running",
       invocationSource: "manual",
       startedAt: new Date(),
+      contextSnapshot: { issueId },
     });
     await db.insert(issues).values({
       id: issueId,

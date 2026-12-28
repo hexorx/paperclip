@@ -489,11 +489,14 @@ describeEmbeddedPostgres("cross-issue interaction resolution cap (routes + postg
     await db.update(agents).set({ permissions: { trustPreset: "low_trust_review" } }).where(eq(agents.id, agentId));
     const interactionId = await seedInteraction(companyId, issueId, "respond");
     const client = app(agentActor(companyId, agentId, runId));
-    for (const response of [
+    const responses = [
       await request(client).post(`/api/issues/${issueId}/comments`).send({ body: "Denied" }),
       await request(client).patch(`/api/issues/${issueId}`).send({ title: "Denied" }),
       await request(client).post(`/api/issues/${issueId}/interactions/${interactionId}/respond`).send(INTERACTION_FIXTURES.respond.body),
-    ]) expect(response.status, JSON.stringify(response.body)).toBe(403);
+    ];
+    // Issue writes stay hidden from this low-trust agent, while the interaction
+    // route returns its explicit actor-only denial before looking up the card.
+    expect(responses.map((response) => response.status)).toEqual([404, 404, 403]);
     expect(await countInfluenceRows(companyId, runId, "issue.cross_issue_influence_observed")).toBe(0);
   }, 30_000);
 

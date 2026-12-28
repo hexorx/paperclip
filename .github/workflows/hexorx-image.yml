@@ -92,15 +92,19 @@ jobs:
       matrix:
         include:
           - label: general-server-1
-            args: --mode general --group general-server --shard-index 0 --shard-count 5
+            args: --mode general --group general-server-without-chat-or-native-runner --shard-index 0 --shard-count 5
           - label: general-server-2
-            args: --mode general --group general-server --shard-index 1 --shard-count 5
+            args: --mode general --group general-server-without-chat-or-native-runner --shard-index 1 --shard-count 5
           - label: general-server-3
-            args: --mode general --group general-server --shard-index 2 --shard-count 5
+            args: --mode general --group general-server-without-chat-or-native-runner --shard-index 2 --shard-count 5
           - label: general-server-4
-            args: --mode general --group general-server --shard-index 3 --shard-count 5
+            args: --mode general --group general-server-without-chat-or-native-runner --shard-index 3 --shard-count 5
           - label: general-server-5
-            args: --mode general --group general-server --shard-index 4 --shard-count 5
+            args: --mode general --group general-server-without-chat-or-native-runner --shard-index 4 --shard-count 5
+          - label: general-chat
+            args: --mode general --group general-chat
+          - label: server-native-runner
+            args: --mode general --group general-server-native-runner
           - label: general-workspaces-a-1
             args: --mode general --group general-workspaces-a --shard-index 0 --shard-count 2
           - label: general-workspaces-a-2
@@ -132,6 +136,15 @@ jobs:
       # Use upstream's test partitioner; all general and serialized suites remain required.
       - run: pnpm run preflight:workspace-links
       - run: pnpm --filter @paperclipai/plugin-sdk ensure-build-deps
+      # Native suites need both package-local debug helpers and release runner
+      # artifacts. Keep them in one job so the complete build is reused by the
+      # suite instead of racing cold Cargo builds across general test shards.
+      - name: Build native test runner binaries
+        if: matrix.label == 'server-native-runner'
+        working-directory: packages/paperclip-runner
+        run: |
+          pnpm build:rust
+          cargo build --release --manifest-path runner/Cargo.toml --locked -p paperclip-runner-core --bin paperclip-runnerd --bin fake-codex-app-server
       - run: node scripts/run-vitest-stable.mjs ${{ matrix.args }}
 
   image:
