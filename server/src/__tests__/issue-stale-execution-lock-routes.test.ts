@@ -621,6 +621,7 @@ describeEmbeddedPostgres("stale issue execution lock routes", () => {
 
     const res = await request(createApp(agentActor(companyId, leadAgentId, leadRunId)))
       .patch(`/api/issues/${issueId}`)
+      .set("X-Paperclip-Run-Id", leadRunId)
       .send({ status: "backlog" });
 
     expect(res.status, JSON.stringify(res.body)).toBe(409);
