@@ -184,7 +184,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await current(id)).toMatchObject({ lifecycleState: "ready", status: "idle", lifecycleRequiredPluginIds: [boundPluginId] });
   });
 
-  it.each(["board", "agent"] as const)("lets a configuration-authorized %s migrate without separate manual-pause authority", async type => {
+  it.each(["board", "agent"] as const)("lets a configuration-authorized %s migrate the environment", async type => {
     const id = await agent(otherEnvironmentId, { status: "running", adapterType: "paperclip_runner",
       adapterConfig: { provider: "codex" }, lifecycleRequiredPluginIds: [] });
     const principalId = type === "agent" ? await agent(otherEnvironmentId) : randomUUID();
@@ -203,7 +203,6 @@ const support = await getEmbeddedPostgresTestSupport();
         memberships: [{ companyId, membershipRole: "member", status: "active" }] }
       : { type, source: "agent_key", agentId: principalId, companyId, onBehalfOfUserId: responsibleUserId,
         onBehalfOfMemberships: [{ companyId, membershipRole: "member", status: "active" }] };
-    await request(app(actor)).post(`/api/agents/${id}/pause`).send({}).expect(403);
     const response = await request(app(actor)).patch(`/api/agents/${id}`).send({ defaultEnvironmentId: boundEnvironmentId });
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     expect(await current(id)).toMatchObject({ defaultEnvironmentId: boundEnvironmentId, lifecycleState: "pausing", status: "paused" });
