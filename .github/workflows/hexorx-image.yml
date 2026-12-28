@@ -44,8 +44,16 @@ jobs:
       - name: Test release publish gate
         run: node --test scripts/hexorx-image.test.mjs
       # Root Vitest does not discover the runner node:test contracts.
+      - name: Install isolated Pi contract packages
+        run: |
+          npm ci --prefix packages/paperclip-runner/scripts/pi-distribution --ignore-scripts --include=optional --omit=dev --no-audit --no-fund --registry=https://registry.npmjs.org
+          git apply --directory=packages/paperclip-runner/scripts/pi-distribution/node_modules/pi-acp patches/pi-acp@0.0.33.patch
       - name: Run runner node:test contracts
-        run: node --test packages/paperclip-runner/test/*.test.mjs
+        run: |
+          PATH="$GITHUB_WORKSPACE/packages/paperclip-runner/scripts/pi-distribution/node_modules/.bin:$PATH" \
+            PAPERCLIP_TEST_PI_ACP_PACKAGE="$GITHUB_WORKSPACE/packages/paperclip-runner/scripts/pi-distribution/node_modules/pi-acp/package.json" \
+            PAPERCLIP_TEST_PI_RUNTIME_ROOT="$GITHUB_WORKSPACE/packages/paperclip-runner/scripts/pi-distribution/node_modules/@earendil-works/pi-coding-agent" \
+            node --test packages/paperclip-runner/test/*.test.mjs
       # The upstream root Vitest project list does not include Hermes.
       - run: pnpm --filter @paperclipai/hermes-paperclip-adapter test
       - run: pnpm --filter @paperclipai/hermes-paperclip-adapter typecheck
