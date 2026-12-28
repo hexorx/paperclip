@@ -2,10 +2,20 @@ import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import Ajv2020 from "ajv/dist/2020.js";
+import { Ajv2020 } from "ajv/dist/2020.js";
 import { describe, expect, it } from "vitest";
 import { createTaskAction } from "../protocol-actions/create-task.js";
 import { createProjectAction } from "../protocol-actions/create-project.js";
+import { readDocumentAction } from "../protocol-actions/read-document.js";
+import { writeDocumentAction } from "../protocol-actions/write-document.js";
+import { listDocumentRevisionsAction } from "../protocol-actions/list-document-revisions.js";
+import { listRoutinesAction } from "../protocol-actions/list-routines.js";
+import { updateRoutineAction } from "../protocol-actions/update-routine.js";
+import {
+  REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH,
+  REQUEST_HUMAN_INPUT_TITLE_MAX_LENGTH,
+  requestHumanInputAction,
+} from "../protocol-actions/request-human-input.js";
 
 import {
   PAPERCLIP_SEMANTIC_ACTION_CATALOG,
@@ -20,6 +30,34 @@ const packageRoot = resolve(
 );
 
 describe("semantic action catalog", () => {
+  it("advertises bounded context paging without adding another tool grant", () => {
+    const schema = paperclipSemanticAction("get_task_context")!.inputSchema;
+    const validate = new Ajv2020({ strict: true }).compile(schema);
+    expect(validate({})).toBe(true);
+    expect(validate({ view: "full", offset: 32_000, contextDigest: "a".repeat(64) })).toBe(true);
+    expect(validate({ view: "full", offset: -1 })).toBe(false);
+    expect(validate({ taskId: "another-task" })).toBe(false);
+  });
+  it.each([readDocumentAction, writeDocumentAction, listDocumentRevisionsAction])(
+    "$id uses the same normalized key contract on every tool surface",
+    (action) => {
+      const ajv = new Ajv2020({ strict: true });
+      const schemas = [
+        action.live.descriptor.inputSchema.properties.key,
+        action.scenario.descriptor.inputSchema.properties.key,
+        paperclipSemanticAction(action.id)!.inputSchema.properties!.key,
+      ];
+      for (const schema of schemas) {
+        const validate = ajv.compile(schema);
+        for (const key of ["reconciliation", "Reconciliation", "K", " ".repeat(56) + "a".repeat(64)]) {
+          expect(validate(key), key).toBe(true);
+        }
+        for (const key of ["reconciliation.md", "../document", "a".repeat(65), " ".repeat(57) + "a".repeat(64)]) {
+          expect(validate(key), key).toBe(false);
+        }
+      }
+    },
+  );
   it("limits project repository URLs to HTTPS GitHub repository paths on both tool surfaces", () => {
     const ajv = new Ajv2020({ allErrors: true, allowUnionTypes: true, strict: true });
     for (const schema of [createProjectAction.live.descriptor.inputSchema, paperclipSemanticAction("create_project")!.inputSchema]) {
@@ -34,6 +72,18 @@ describe("semantic action catalog", () => {
         "https://github.com/org/repo#fragment", "https://github.com/org/repo/tree/main",
         "https://github.com/../repo", "https://github.com/org/..",
       ]) expect(validate({ ...input, repositoryUrls: [url] }), url).toBe(false);
+    }
+  });
+
+  it("advertises human assignment in both task creation contracts", () => {
+    const ajv = new Ajv2020({ allErrors: true, allowUnionTypes: true, strict: true });
+    for (const schema of [createTaskAction.live.descriptor.inputSchema, paperclipSemanticAction("create_task")!.inputSchema]) {
+      const validate = ajv.compile(schema);
+      const input = { title: "Hello", idempotencyKey: "hello", assigneeUserId: "company-owner" };
+      expect(validate(input), JSON.stringify(validate.errors)).toBe(true);
+      expect(validate({ ...input, assigneeUserId: null })).toBe(true);
+      expect(validate({ ...input, assigneeUserId: 42 })).toBe(false);
+      expect(validate({ ...input, undeclaredField: true })).toBe(false);
     }
   });
 
@@ -57,13 +107,57 @@ describe("semantic action catalog", () => {
       (action) => action.operationId,
     );
 
-    expect(operationIds).toHaveLength(32);
+    expect(operationIds).toHaveLength(65);
+    expect(operationIds).toContain("set_task_monitor");
+    expect(operationIds).toContain("send_chat_message");
     expect(new Set(operationIds).size).toBe(operationIds.length);
     expect(operationIds).not.toContain("generic_api_request");
     expect(Object.isFrozen(PAPERCLIP_SEMANTIC_ACTION_CATALOG)).toBe(true);
     expect(
       Object.isFrozen(paperclipSemanticAction("write_document")?.inputSchema),
     ).toBe(true);
+  });
+
+  it("declares hire_agent as a native identity-only mutation", () => {
+    const hire = paperclipSemanticAction("hire_agent");
+    expect(hire).toMatchObject({
+      effect: "write",
+      requiredClaims: ["delegation:agents:create"],
+      allowedModes: ["standard", "skill_test"],
+    });
+    expect(hire?.inputSchema.properties).not.toHaveProperty("adapterConfig");
+    expect(hire?.inputSchema.properties).not.toHaveProperty("env");
+  });
+
+  it("keeps each live action's required claims in the catalog", () => {
+    for (const action of [listRoutinesAction, updateRoutineAction]) {
+      expect(paperclipSemanticAction(action.id)?.requiredClaims).toEqual(action.live.descriptor.requiredClaims);
+    }
+    expect(paperclipSemanticAction("list_routines")?.requiredClaims).toEqual(["routines:read"]);
+  });
+
+  it("keeps request_human_input title and prompt bounds aligned across both tool surfaces", () => {
+    const ajv = new Ajv2020({ allErrors: true, allowUnionTypes: true, strict: false });
+    const title = "t".repeat(REQUEST_HUMAN_INPUT_TITLE_MAX_LENGTH);
+    const prompt = "p".repeat(REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH);
+    const input = {
+      idempotencyKey: "bounds-check",
+      interactionKind: "confirmation",
+      title,
+      prompt,
+      continuationPolicy: "wake_assignee",
+    };
+    for (const schema of [
+      requestHumanInputAction.live.descriptor.inputSchema,
+      paperclipSemanticAction("request_human_input")!.inputSchema,
+    ]) {
+      expect(schema.properties?.title).toMatchObject({ maxLength: REQUEST_HUMAN_INPUT_TITLE_MAX_LENGTH });
+      expect(schema.properties?.prompt).toMatchObject({ maxLength: REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH });
+      const validate = ajv.compile(schema);
+      expect(validate(input), JSON.stringify(validate.errors)).toBe(true);
+      expect(validate({ ...input, title: `${title}t` })).toBe(false);
+      expect(validate({ ...input, prompt: `${prompt}p` })).toBe(false);
+    }
   });
 
   it("compiles every operation input and output schema", () => {

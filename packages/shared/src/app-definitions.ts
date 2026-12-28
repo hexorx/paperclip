@@ -4,14 +4,33 @@ import type { AppDefinition, ConnectionMethodDef, FieldDef } from "./types/app-d
 import type { ToolConnectionOwnership } from "./types/tool-access.js";
 
 export const CONNECTABLE_APP_SLUGS = new Set([
-  "anthropic", "openai", "openrouter", "xai",
+  "anthropic", "openai", "openrouter", "xai", "antigravity", "bedrock",
+  "responses-api", "messages-api", "chat-completions-api", "local",
   "agentmail",
+  "browser-use-cloud",
+  "daytona",
+  "unikraft",
+  "vercel",
+  "1password",
+  "cognee",
   ...SELF_SERVE_MCP_CANDIDATES.map((entry) => entry.slug),
+  "monday",
+  "enterpret",
   "zapier",
+  "arcade",
+  "executor",
   "slack",
+  "slackbot",
   "notion",
+  "paperclip-notebook",
+  "railway",
+  "aws",
   "posthog",
   "linear",
+  "linkedin",
+  "buffer",
+  "okara",
+  "spreadjam",
   "google-sheets",
   "context7",
   "shopify",
@@ -24,11 +43,25 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "google-chat",
   "google-people",
   "google-workspace-search",
+  "google-workspace",
+  "google-workspace-closed-beta",
   "github",
+  "github-code-review-bot",
+  "github-copilot",
   "discord",
+  "speko",
   "microsoft-teams",
   "telegram",
   "imessage-photon",
+  "trello",
+  "customer-io",
+  "figma",
+  "hubspot",
+  "dropbox",
+  "attio",
+  "canva",
+  "otter-ai",
+  "apollo",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>
@@ -43,18 +76,17 @@ export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>
  */
 export const APP_STORE_HIDDEN_SLUGS = new Set([
   "beehiiv",
-  "bitly",
   "brex",
   "candid",
+  "clickup",
   "coda",
-  "composio",
-  "context7",
   "egnyte",
   "embat",
   "kernel",
+  "klaviyo",
   "local-falcon",
-  "make",
   "manufact",
+  "monday",
   "oreilly",
   "planetscale",
   "razorpay",
@@ -76,16 +108,33 @@ export const DEFAULT_OWNERSHIP_AVAILABILITY: Record<ToolConnectionOwnership, boo
   dcr: true,
 };
 
+/**
+ * Connector types contributed by enabled plugins (see `plugin-apps.ts`). The
+ * host replaces the whole set whenever it reads plugin state, and the board UI
+ * replaces it from each gallery response, so a disabled plugin's apps drop out
+ * of every lookup below. Slugs are namespaced, so this set can never shadow a
+ * built-in app.
+ */
+let pluginAppDefinitions = new Map<string, AppDefinition>();
+
+export function setPluginAppDefinitions(definitions: readonly AppDefinition[]): void {
+  pluginAppDefinitions = new Map(definitions.filter((app) => app.plugin).map((app) => [app.slug, app]));
+}
+
+export function listPluginAppDefinitions(): AppDefinition[] {
+  return [...pluginAppDefinitions.values()];
+}
+
 export function getConnectableAppDefinition(slug: string): AppDefinition | null {
-  return CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === slug) ?? null;
+  return CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === slug) ?? pluginAppDefinitions.get(slug) ?? null;
 }
 
 export function getAppStoreDefinition(slug: string): AppDefinition | null {
-  return APP_STORE_DEFINITIONS.find((app) => app.slug === slug) ?? null;
+  return APP_STORE_DEFINITIONS.find((app) => app.slug === slug) ?? pluginAppDefinitions.get(slug) ?? null;
 }
 
 export function isAppStoreVisibleSlug(slug: string | null | undefined): boolean {
-  return Boolean(slug && !APP_STORE_HIDDEN_SLUGS.has(slug) && CONNECTABLE_APP_SLUGS.has(slug));
+  return Boolean(slug && ((!APP_STORE_HIDDEN_SLUGS.has(slug) && CONNECTABLE_APP_SLUGS.has(slug)) || pluginAppDefinitions.has(slug)));
 }
 
 function wildcardPatternToRegExp(pattern: string): RegExp {
@@ -124,6 +173,39 @@ export function getAvailableConnectionMethods(app: AppDefinition): ConnectionMet
  * left every write action Off. Capability metadata is the durable signal; apps
  * without an explicit write/draft capability retain their declared order.
  */
+export function connectionMethodUsesManagedConnector(
+  method: ConnectionMethodDef | null | undefined,
+): boolean {
+  return method?.oauthStrategy === "paperclip_cloud_connector"
+    || method?.oauthStrategy === "paperclip_id_connector";
+}
+
+/**
+ * Resolve the alternate non-managed method offered on the Paperclip Cloud
+ * unavailable/enrollment screen when a managed OAuth profile is withheld.
+ *
+ * Reads availability-filtered methods from the runtime gallery entry so an
+ * unavailable ownership mode is never offered, preferring customer-owned OAuth
+ * apps first and falling back to an available tool API-key method.
+ */
+export function getManagedConnectorFallbackMethod(
+  app: AppDefinition | null | undefined,
+): ConnectionMethodDef | null {
+  if (!app) return null;
+  const availableMethods = getAvailableConnectionMethods(app);
+  const customOAuthMethod = availableMethods.find((candidate) =>
+    connectionMethodAcceptsCustomerOAuthClient(candidate)
+    && !connectionMethodSupportsAutomaticOAuth(candidate),
+  );
+  if (customOAuthMethod) return customOAuthMethod;
+  return availableMethods.find((candidate) =>
+    candidate.auth === "api_key"
+    && candidate.transport !== "runtime_auth"
+    && candidate.purpose !== "ai"
+    && candidate.purpose !== "channel",
+  ) ?? null;
+}
+
 export function getRecommendedConnectionMethod(
   methods: readonly ConnectionMethodDef[],
 ): ConnectionMethodDef | null {
@@ -131,18 +213,13 @@ export function getRecommendedConnectionMethod(
     const capabilityKey = method.capabilityProfile?.key;
     return capabilityKey === "write" || capabilityKey === "draft";
   });
-  const managedMethods = methods.filter((method) =>
-    method.oauthStrategy === "paperclip_cloud_connector"
-    || method.oauthStrategy === "paperclip_id_connector"
-  );
+  const managedMethods = methods.filter(connectionMethodUsesManagedConnector);
 
-  // When a managed pilot advertises only read access, defaulting to a
-  // customer-owned write method would turn the available one-click path into
-  // an OAuth client setup form. Capability-specific callers pass only the
-  // selected group, so explicit write/draft choices keep their own fallback.
+  // Prefer the permissions needed for agent work, then the simplest sign-in.
+  // Explicit read-only selections pass their own capability group here.
   return recommendedCapability(managedMethods)
-    ?? managedMethods[0]
     ?? recommendedCapability(methods)
+    ?? managedMethods[0]
     ?? methods[0]
     ?? null;
 }
@@ -157,9 +234,28 @@ export function getAvailableConnectionMethod(
     : getRecommendedConnectionMethod(methods);
 }
 
+/**
+ * Methods removed from new connection setup that remain reconnectable on the
+ * server for previously persisted connections.
+ */
+const RETIRED_RECONNECTABLE_CONNECTION_METHODS: Readonly<
+  Record<string, ReadonlySet<string>>
+> = {
+  buffer: new Set(["mcp-oauth"]),
+};
+
+export function isRetiredReconnectableConnectionMethod(
+  slug: string | null | undefined,
+  methodKey: string | null | undefined,
+): boolean {
+  return Boolean(
+    slug && methodKey && RETIRED_RECONNECTABLE_CONNECTION_METHODS[slug]?.has(methodKey),
+  );
+}
+
 export function connectionMethodSupportsAutomaticOAuth(method: ConnectionMethodDef | null | undefined): boolean {
   return method?.auth === "oauth" && (
-    (method.oauthStrategy === "paperclip_cloud_connector" || method.oauthStrategy === "paperclip_id_connector")
+    connectionMethodUsesManagedConnector(method)
     || method.ownershipModes.includes("dcr")
   );
 }
@@ -187,6 +283,7 @@ export function connectionMethodRequiresConfiguration(method: ConnectionMethodDe
     || visibleTenantFields.length
     || visibleExtensionFields.length
     || method.configRequirements?.atLeastOneOf?.length
+    || Object.keys((method.settingsSchema?.properties as Record<string, unknown> | undefined) ?? {}).length
     // "Use your own OAuth app" is an advanced alternative when DCR/CIMD is
     // available, not a required setup field. Only customer-client-only methods
     // must stop on the configuration screen.
@@ -202,7 +299,7 @@ export function appSupportsCatalogSetup(app: AppDefinition | null | undefined): 
 }
 
 export function isConnectableAppSlug(slug: string | null | undefined): boolean {
-  return Boolean(slug && CONNECTABLE_APP_SLUGS.has(slug));
+  return Boolean(slug && (CONNECTABLE_APP_SLUGS.has(slug) || pluginAppDefinitions.has(slug)));
 }
 
 export function appSupportsAutomaticOAuth(app: AppDefinition | null | undefined): boolean {
@@ -213,8 +310,16 @@ export function appAcceptsCustomerOAuthClient(app: AppDefinition | null | undefi
   return Boolean(app && getAvailableConnectionMethods(app).some(connectionMethodAcceptsCustomerOAuthClient));
 }
 
-export function credentialConfigPath(field: FieldDef): string {
+export function credentialConfigPath(field: FieldDef, method?: ConnectionMethodDef | null): string {
+  if (method?.transport === "local_stdio" && method.keyPlacement?.location === "env") return `env.${field.key}`;
   return `credentials.${field.key}`;
+}
+
+/** Older credential references used bare names; current references use paths. */
+export function connectionCredentialConfigPath(ref: { name: string }): string {
+  return /^(credentials|headers|oauth|remote)\./.test(ref.name)
+    ? ref.name
+    : `credentials.${ref.name}`;
 }
 
 export function resolveConnectionMethodServerUrl(
@@ -244,12 +349,40 @@ export function resolveConnectionMethodServerUrl(
 
 export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string | null): Record<string, unknown> {
   // Keep the parameters in the public contract: callers resolve defaults for a
-  // concrete app/method even though the initial policy is now uniform. This is
-  // an open default, not an approval bypass: connection finalization remains a
-  // configure-authorized, audited operation, and Ask first stays available as
-  // an operator-selected policy for any action after the connection is made.
-  void app;
-  void methodKey;
+  // concrete app/method. Connection finalization remains a configure-authorized,
+  // audited operation, and Ask first stays available as an operator-selected
+  // policy for any action after the connection is made.
+  const method = methodKey
+    ? app.methods.find((candidate) => candidate.key === methodKey)
+    : null;
+  if (app.slug === "gmail" && method?.capabilityProfile?.key === "archive") {
+    return {
+      access: "all_agents",
+      askFirstRiskLevels: ["write", "destructive"],
+    };
+  }
+  // Enterpret's run_graph_query self-reports readOnlyHint but executes Cypher
+  // and has not been established as read-only. Classify it as write (server
+  // classifyRisk) and require Ask first so new token connections do not ship
+  // that action as Allowed.
+  if (app.slug === "enterpret") {
+    return {
+      access: "all_agents",
+      askFirstRiskLevels: ["write", "destructive"],
+    };
+  }
+  // SpreadJam OAuth and workspace API keys inherit the signed-in user's full
+  // workspace role (including publishing, credit-spending, billing allocation,
+  // and delete actions), and Okara's mcp:write scope allows mutations across
+  // all accessible projects, and Kitful's write_article spends account credits
+  // while publish_article puts a post live. Start write and destructive actions
+  // on Ask first on new connections while keeping read actions immediately usable.
+  if (app.slug === "spreadjam" || app.slug === "okara" || app.slug === "kitful") {
+    return {
+      access: "all_agents",
+      askFirstRiskLevels: ["write", "destructive"],
+    };
+  }
   return {
     access: "all_agents",
     askFirstRiskLevels: [],

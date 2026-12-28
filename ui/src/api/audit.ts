@@ -53,6 +53,7 @@ export interface AuditActionFilters {
   responsibleUserId?: string | null;
   runId?: string | null;
   entityType?: string | null;
+  /** Exact entity ID. */
   entityId?: string | null;
   /** Action-domain prefix, e.g. `issue.` or `issue.comment_added`. */
   action?: string | null;

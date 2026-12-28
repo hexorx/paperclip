@@ -1,4 +1,6 @@
+import { inArray } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
+import { drizzle } from "drizzle-orm/postgres-js";
 import {
   agents, companies, createDb, heartbeatRuns, issues, principalPermissionGrants,
   projects, toolApplications, toolCatalogEntries, toolConnections, toolPolicies,
@@ -12,9 +14,26 @@ type Db = ReturnType<typeof createDb>;
 // must read only the context ids out of it.
 const LARGE_TASK_TEXT = "Task description. ".repeat(12_000);
 
+/** A second handle on the same connection pool that records every statement. */
+export function recordingDb(db: Db) {
+  const statements: string[] = [];
+  const statementParams: unknown[][] = [];
+  const recorded = drizzle(db.$client, {
+    schema: db._.fullSchema,
+    logger: {
+      logQuery: (query: string, params: unknown[]) => {
+        statements.push(query);
+        statementParams.push(params);
+      },
+    },
+  }) as unknown as Db;
+  return { db: recorded, statements, statementParams };
+}
+
 export async function createListingFixture(
   db: Db,
   toolCount: number,
+  options: { broadBindings?: boolean; connectionCount?: number } = {},
 ) {
   const company = await db.insert(companies).values({
     name: `Listing ${randomUUID()}`,
@@ -89,6 +108,16 @@ export async function createListingFixture(
     })),
   ).returning();
 
+  for (let i = 1; i < (options.connectionCount ?? 1); i += 1) {
+    const extra = await db.insert(toolConnections).values({
+      companyId: company.id, applicationId: application.id, name: `Listing connection ${i}`,
+      uid: `test/${randomUUID()}`, transport: "mcp_remote", status: "active", enabled: true,
+      healthStatus: "ok", config: { url: "https://8.8.8.8/mcp" },
+    }).returning().then((rows) => rows[0]!);
+    const ids = entries.filter((_, index) => index % (options.connectionCount ?? 1) === i).map((entry) => entry.id);
+    if (ids.length > 0) await db.update(toolCatalogEntries).set({ connectionId: extra.id }).where(inArray(toolCatalogEntries.id, ids));
+  }
+
   // The gateway profile allows every tool except one excluded entry. The
   // company and agent bindings lose to the narrower gateway binding.
   const gatewayProfile = await db.insert(toolProfiles).values({
@@ -110,10 +139,12 @@ export async function createListingFixture(
     name: `Broad profile ${randomUUID()}`,
     defaultAction: "deny",
   }).returning().then((rows) => rows[0]!);
-  await db.insert(toolProfileBindings).values([
-    { companyId: company.id, profileId: broadProfile.id, targetType: "company", targetId: company.id },
-    { companyId: company.id, profileId: broadProfile.id, targetType: "agent", targetId: agent.id },
-  ]);
+  if (options.broadBindings !== false) {
+    await db.insert(toolProfileBindings).values([
+      { companyId: company.id, profileId: broadProfile.id, targetType: "company", targetId: company.id },
+      { companyId: company.id, profileId: broadProfile.id, targetType: "agent", targetId: agent.id },
+    ]);
+  }
   await db.insert(toolPolicies).values([
     {
       companyId: company.id,

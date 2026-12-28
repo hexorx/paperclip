@@ -97,7 +97,7 @@ In the Paperclip UI or via API, create an agent with adapter type `hermes_local`
   "adapterConfig": {
     "model": "anthropic/claude-sonnet-4",
     "maxIterations": 50,
-    "timeoutSec": 300,
+    "timeoutSec": 1800,
     "persistSession": true,
     "enabledToolsets": ["terminal", "file", "web"]
   }
@@ -222,7 +222,7 @@ Create issues in Paperclip and assign them to your Hermes agent. On each heartbe
 |-------|------|---------|-------------|
 | `model` | string | `anthropic/claude-sonnet-4` | Model in `provider/model` format |
 | `provider` | string | *(auto-detected)* | API provider: `auto`, `openrouter`, `nous`, `openai-codex`, `zai`, `kimi-coding`, `minimax`, `minimax-cn` |
-| `timeoutSec` | number | `300` | Execution timeout in seconds |
+| `timeoutSec` | number | `1800` | Execution timeout in seconds |
 | `graceSec` | number | `10` | Grace period before SIGKILL |
 
 ### Tools
@@ -237,6 +237,7 @@ Available toolsets: `terminal`, `file`, `web`, `browser`, `code_execution`, `vis
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
+| `cwd` | string | *(assigned task workspace)* | Absolute working directory override. Without an override, use Paperclip's resolved task workspace. |
 | `persistSession` | boolean | `true` | Resume sessions across heartbeats |
 | `worktreeMode` | boolean | `false` | Git worktree isolation |
 | `checkpoints` | boolean | `false` | Enable filesystem checkpoints for rollback |
@@ -311,6 +312,43 @@ up where the last one left off, maintaining conversation context,
 memories, and tool state across heartbeats. The `sessionCodec` validates
 and migrates session state between runs.
 
+### Managed instructions and resumed turns
+
+The local adapter reads `instructionsFilePath` on every run. It sends that
+bundle, its relative-reference base directory, and the standard Paperclip API
+guidance through Hermes's native `HERMES_EPHEMERAL_SYSTEM_PROMPT` overlay.
+Hermes applies this overlay at each model request, including after context
+compression. It does not append the overlay to saved user turns. This requires
+a Hermes CLI that supports the [documented environment hook](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/reference/environment-variables.md).
+
+Fresh sessions, resumed sessions, and session resets all receive the current
+bundle. Edits take effect on the next run; removing the bundle removes it from
+the next overlay. The server's session compatibility and conversation generation
+checks still control session reuse. A missing or failed resume remains a failed
+run and requires an explicit session reset; it does not automatically restart
+work. The next fresh run receives the complete current instruction overlay.
+
+The `-q` user turn contains current runtime identity, task/wake context, handoff
+content, and the rendered custom `promptTemplate`, if configured. Custom templates
+run on every normal wake. `quiet` changes CLI display only. Disabling persistence
+uses full fresh-session context even if old session parameters are supplied.
+
+An explicit `HERMES_EPHEMERAL_SYSTEM_PROMPT` in `env` is preserved before the
+Paperclip overlay. Hermes gives this environment hook precedence over its profile's
+configured personality/system prompt. Put required additional profile guidance in
+that explicit environment value or in the managed bundle. Paperclip does not write
+Hermes profile files or modify the parent process environment. Existing copies in
+old user turns remain in history until Hermes compresses them or the session resets.
+
+Run the credential-free capture-process regression tests with:
+
+```sh
+pnpm --filter @paperclipai/hermes-paperclip-adapter test -- src/server/execute.instructions.test.ts
+```
+
+These tests verify actual child-process arguments and environment, not provider
+billing, model behavior, or measured token savings.
+
 ### Skills Integration
 
 The adapter scans two skill sources and merges them:
@@ -343,52 +381,41 @@ MIT — see [LICENSE](LICENSE)
 
 ### Gateway cancellation and event acceptance
 
-The adapter awaits the host's `onCancellationReady` registration before dispatch
-and observes operator cancellation during registration, create and observation.
-Readiness is bounded by cancellation, the run deadline, and a 30-second ceiling
-even when the run deadline is disabled. No dispatch occurs when readiness loses
-that race. The host registration barrier refuses to publish a finished executor,
-including when an earlier Stop settles after readiness has timed out.
-Ambiguous create recovery uses `POST /v1/run-reservations/stop` with the original body,
-session header and idempotency key. A compatible gateway must durably reserve a
-cancelled key before acknowledging an absent run, preventing a delayed create
-from invoking inference. No ambiguous create is automatically re-dispatched.
-Native gateways without this extension return an explicit unknown outcome after
-bounded recovery; a late create ID still triggers stop within the transport's
-60-second lifetime. Unknown outcomes require reconciliation before another run.
+The adapter awaits the host's `onCancellationReady` registration before
+creating a run and observes operator cancellation during registration, create,
+and observation. Readiness is bounded by cancellation, the run deadline, and a
+30-second ceiling even when the run deadline is disabled. No dispatch occurs
+when readiness loses that race. A create request also has a bounded lifetime;
+if its outcome is ambiguous, the adapter reports an unknown outcome rather than
+retrying inference. A late create ID still triggers a stop attempt. Unknown
+outcomes require reconciliation before another run.
 
 A stop endpoint acknowledgment is not proof of termination. The host-facing
-`resultJson.executionCancellation.state` is `acknowledged` only after proven no
-dispatch or a terminal status read; ambiguous creates and unconfirmed termination
-remain `requested`. A Stop racing final reconciliation follows the same rule.
-For a dispatched run, final polling must observe a terminal run before
-`stop_confirmed` is true. Queue `timeout` is terminal even
-when the overall adapter timeout is disabled. Terminal SSE is reconciled with a
-bounded final status read to retain output and usage. A missing final status
-returns `hermes_gateway_final_status_unconfirmed`.
+`resultJson.executionCancellation.state` is acknowledged only after proven no
+dispatch or a terminal status read; ambiguous creates and unconfirmed
+termination remain requested. A dispatched run must reach a terminal status
+before `stop_confirmed` is true. Terminal SSE is reconciled with a bounded final
+status read to retain output and usage. Missing final status returns
+`hermes_gateway_final_status_unconfirmed`.
 
 Authoritative `event_gap: true`, SSE `compatibility.gap`, cursor rejection, or
 completed polling without terminal event delivery returns a nonzero result.
 Polling output and usage are retained, but polling-only completion does not
-satisfy reconnect acceptance. Temporary disconnects can still reconnect using
-the last event cursor, including ID-only updates and empty-ID resets; cursor-only
-blocks do not emit application events. The box shim owns replay retention and
-native gaps. Unknown termination takes diagnostic priority over a gap; once
-termination is verified, a gap takes priority over timeout. The secondary
-timeout evidence remains in `resultJson.timed_out`. Gap-primary and
-unconfirmed outcomes set `timedOut: false` so the host does not replace their
-error code with generic timeout.
+satisfy reconnect acceptance. Temporary disconnects can reconnect using the
+last event cursor, including ID-only updates and empty-ID resets; cursor-only
+blocks do not emit application events. Unknown termination takes diagnostic
+priority over a gap; once termination is verified, a gap takes priority over
+timeout. Secondary timeout evidence remains in `resultJson.timed_out`.
 
 The optional `src/gateway/server/shim-contract.test.ts` tests the real adapter
 against the separately maintained `hexorx/mindi` shim and a fake native backend.
-Set `HERMES_COMPAT_SOURCE` to `apps/agent-box-hermes` in that checkout and install
-its `requirements-test.txt` in the selected Python environment before running
-this package's tests. No model or production endpoint is contacted. Without the
-variable, the four cross-repository contract tests are explicitly skipped.
+Set `HERMES_COMPAT_SOURCE` to `apps/agent-box-hermes` in that checkout and
+install its `requirements-test.txt` in the selected Python environment before
+running this package's tests. No model or production endpoint is contacted.
+Without the variable, the four cross-repository contract tests are skipped.
 
 The always-on `test/host-cancellation.test.ts` uses the production host Stop
 ownership and registration barriers with in-memory persistence and fake HTTP.
 It covers Stop before create, registration races, stalled create headers/body,
-observation, and terminal reconciliation. It checks the host acknowledgment
-contract for both proven termination and outcomes that remain unconfirmed.
-It is an offline contract test, not a board UI or database integration test.
+observation, and terminal reconciliation. It is an offline contract test, not
+a board UI or database integration test.

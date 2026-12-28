@@ -200,7 +200,7 @@ export async function buildInventories({ repoRoot, evalRoot }) {
 
   const evalDirectory = resolve(evalRoot, "skills/paperclip/tests/cases");
   const { readdir } = await import("node:fs/promises");
-  const caseNames = (await readdir(evalDirectory)).filter((name) => name.endsWith(".yaml")).sort();
+  const caseNames = (await readdir(evalDirectory)).filter((name) => name.endsWith(".yaml") && !name.startsWith("rf-case-")).sort();
   const evalRows = await Promise.all(caseNames.map(async (name) => parseCase(
     await readFile(resolve(evalDirectory, name), "utf8"),
     `paperclip-evals/paperclip-skill-optimization/skills/paperclip/tests/cases/${name}`,
@@ -221,16 +221,16 @@ export async function buildInventories({ repoRoot, evalRoot }) {
 }
 
 export async function buildSkillInventory(repoRoot) {
-  const skillRoot = resolve(repoRoot, "skills/paperclip");
-  const skillFiles = ["SKILL.md", "references/artifacts.md", "references/cases.md", "references/company-skills.md", "references/issue-workspaces.md", "references/routines.md", "references/workflows.md", "references/api-reference.md"];
+  const { skillSources: skillFiles } = JSON.parse(await readFile(resolve(repoRoot,
+    "packages/paperclip-runner/spec/capability/source-contract.json"), "utf8"));
   const rows = (await Promise.all(skillFiles.map(async (file) => parseSkillHeadings(
-    await readFile(resolve(skillRoot, file), "utf8"),
-    `skills/paperclip/${file}`,
+    await readFile(resolve(repoRoot, file), "utf8"),
+    file,
   )))).flat();
   return {
     schemaVersion: 2,
     inventoryRole: "normative",
-    generatedFrom: skillFiles.map((file) => `skills/paperclip/${file}`),
+    generatedFrom: skillFiles,
     rows,
   };
 }
@@ -247,7 +247,7 @@ export async function buildMcpInventory(repoRoot) {
 
 export function validateInventories(inventories) {
   const errors = [];
-  const expectedCounts = { capabilities: 155, evaluations: 106, legacyMcpAliases: 42 };
+  const expectedCounts = { capabilities: 162, evaluations: 103, legacyMcpAliases: 42 };
   const normativeNames = ["capabilities", "evaluations"];
   const normativeRows = new Map();
   const globalNormativeIds = new Set();

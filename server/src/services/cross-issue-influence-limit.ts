@@ -34,6 +34,11 @@ export function crossIssueInfluenceRunContextError() {
   return forbidden(body.error, body.details);
 }
 
+function issueWriteRunContextUnavailableError() {
+  const { body } = issueWriteDenialResponse("issue_write_run_context_unavailable");
+  return forbidden(body.error, body.details);
+}
+
 function readRunSourceIssueId(contextSnapshot: unknown) {
   if (!contextSnapshot || typeof contextSnapshot !== "object" || Array.isArray(contextSnapshot)) return null;
   const context = contextSnapshot as Record<string, unknown>;
@@ -110,22 +115,21 @@ export async function observeCrossIssueInfluence(
       run.companyId !== input.companyId ||
       run.agentId !== input.agentId
     ) {
-      throw crossIssueInfluenceRunContextError();
+      throw issueWriteRunContextUnavailableError();
     }
 
+    // An unscoped run (timer heartbeat with no checked-out issue) has no source
+    // issue, so every issue write it makes is cross-issue by definition and
+    // spends the cap. The locked run row above is the attribution anchor;
+    // rejecting these writes as run-less left live heartbeat runs unable to
+    // comment or update any task at all.
     const sourceIssueId = readRunSourceIssueId(run.contextSnapshot);
     if (!sourceIssueId) {
-      // source/triggerDetail are accepted by the public wake API. Only a live
-      // run with a company/agent/run-bound scheduler receipt gets this scope.
-      // No source issue is invented: every write spends the shared budget.
+      // Only a company/agent/run-bound system scheduler receipt grants taskless timer scope.
       if (
-        run.invocationSource !== "timer" ||
-        run.triggerDetail !== "system" ||
-        run.status !== "running" ||
-        !run.wakeupRequestId
-      ) {
-        throw crossIssueInfluenceRunContextError();
-      }
+        run.invocationSource !== "timer" || run.triggerDetail !== "system" ||
+        run.status !== "running" || !run.wakeupRequestId
+      ) throw crossIssueInfluenceRunContextError();
       const schedulerWake = await tx
         .select({ id: agentWakeupRequests.id })
         .from(agentWakeupRequests)
@@ -143,12 +147,10 @@ export async function observeCrossIssueInfluence(
         .then((rows) => rows[0] ?? null);
       if (!schedulerWake) throw crossIssueInfluenceRunContextError();
     }
-    if (
-      sourceIssueId && (
-        sourceIssueId === input.targetIssueId ||
-        (input.targetIssueIdentifier && sourceIssueId.toUpperCase() === input.targetIssueIdentifier.toUpperCase())
-      )
-    ) {
+    if (sourceIssueId && (
+      sourceIssueId === input.targetIssueId ||
+      (input.targetIssueIdentifier && sourceIssueId.toUpperCase() === input.targetIssueIdentifier.toUpperCase())
+    )) {
       return null;
     }
 
