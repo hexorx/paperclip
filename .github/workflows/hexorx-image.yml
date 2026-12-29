@@ -145,7 +145,10 @@ jobs:
         run: |
           pnpm build:rust
           cargo build --release --manifest-path runner/Cargo.toml --locked -p paperclip-runner-core --bin paperclip-runnerd --bin fake-codex-app-server
-      - run: node scripts/run-vitest-stable.mjs ${{ matrix.args }}
+      - name: Run test suites
+        env:
+          PAPERCLIP_TEST_RUNNER_PREBUILT: ${{ matrix.label == 'server-native-runner' && '1' || '0' }}
+        run: node scripts/run-vitest-stable.mjs ${{ matrix.args }}
 
   image:
     needs: [verify]
