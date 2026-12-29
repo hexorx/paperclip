@@ -26,19 +26,26 @@ inventory below.
   headers are redacted. Retain stricter fork validation and tests where behavior
   differs from upstream.
 - **Taskless scheduler timer scope — kept/adapted.** A taskless timer can mutate
-  only its run/company/agent-bound issue context. Cross-issue influence and
-  resolution are bounded and covered by the corresponding unit/Postgres tests.
+  only after a persisted scheduler wake receipt matches its run, company, and
+  agent and carries timer/system provenance plus the `heartbeat_timer` reason.
+  Agent-supplied timer labels are rejected. Every mutation attempt spends the
+  atomic per-run cross-issue budget, including repeated writes to one target;
+  no source issue is synthesized. Route-specific authority, low-trust
+  boundaries, resolver policy, and checkout ownership still apply. Historical
+  runs without a matching receipt are denied. Issue-scoped runs keep their
+  existing behavior. The corresponding unit/Postgres tests cover this contract.
 - **Bounded wake environment transport — dropped with evidence.** The target
   release removes `PAPERCLIP_WAKE_PAYLOAD_JSON` from the environment contract,
   rejects it in configuration, and strips inherited copies. Wake context now
   travels in the full prompt, so the fork's environment-size limiter is
   redundant and incompatible with the target.
-- **Hermes cancellation/event-gap behavior (upstream PR #14523) — kept and
-  adapted.** It covers cancellation readiness, bounded create/stop handling, SSE
-  cursor tracking, event-gap failure, and terminal status reconciliation. No
-  durable run-reservation endpoint is assumed; an ambiguous create remains
-  explicitly unknown and needs operator reconciliation. See the gateway section
-  in the Hermes adapter README.
+- **Hermes cancellation/event-gap behavior (upstream PR #14523, closed and
+  unmerged) — kept and adapted in this fork without waiting on upstream.** It
+  covers cancellation readiness, bounded create/stop handling, SSE cursor
+  tracking, event-gap failure, and terminal status reconciliation. No durable
+  run-reservation endpoint is assumed; an ambiguous create remains explicitly
+  unknown and needs operator reconciliation. See the gateway section in the
+  Hermes adapter README.
 - **Fork image/workflow/version handling — kept/adapted.** The fork image
   workflow validates its own source and version; the upstream PR workflow is
   gated off for this repository.
@@ -47,6 +54,24 @@ inventory below.
   low-trust restrictions retain precedence.
 - **Runner node:test CI coverage — kept.** The Hexorx image workflow explicitly
   runs runner contracts because the root Vitest suite does not discover them.
+- **Photon resume handoff wakeup synchronization (upstream #26656, commit
+  `c16e63e5cb82fa8265cf562175d6f10d2eb02fbb`) — backported, test-only.**
+  Retries pending deliveries while waiting up to 10 seconds for the exact
+  single expected wakeup. This accounts for the existing 2-second retry when
+  endpoint-row authorization meets transient contention; the cardinality
+  assertion is unchanged.
+- **Photon linked-chat and DM wakeup synchronization (upstream #27035, commit
+  `da359ec130b702d0b7582796181375e365c2c586`) — backported, test-only.**
+  The shared link helper and DM continuation test retry pending deliveries
+  while waiting for their expected principal and exactly two wakeups. Assertions
+  and expected values remain unchanged; a permanently missing event still
+  fails after 10 seconds.
+- **Native Runner integration test build reuse — fork CI setup + test guard.**
+  The dedicated `server-native-runner` job builds the release runner before
+  Vitest. That lane marks the binary prebuilt, and `dot-runner.test.ts` verifies
+  the expected artifact exists instead of unconditionally invoking a second
+  Cargo build. Non-prebuilt local/test runs still build as before. No runtime
+  code changed.
 
 ## Build and publication
 
@@ -70,6 +95,13 @@ publish `latest` or an upstream version tag. Publication must not change package
 visibility. Keep the package private unless the owner explicitly approves
 public visibility. Give deployment a read-only package credential through the
 existing secret mechanism when needed.
+
+The person dispatching must first confirm the selected commit is on `hexorx`,
+with Josh's approval. For example, run
+`gh api repos/hexorx/paperclip/compare/<sha>...hexorx --jq .status` and require
+`ahead` or `identical`. The workflow validates only the full SHA format; it
+does not verify that the commit belongs to `hexorx`. Leave the workflow's
+validation unchanged unless a separate reviewed change is approved.
 
 ## Moving to a new upstream release
 
@@ -96,11 +128,20 @@ restore path works. The owner must explicitly approve a control-plane restart.
 After the swap, check application health and validate Hermes behavior, including
 cancellation and event-gap handling.
 
+Build with source and version arguments so health metadata and OCI labels carry
+the exact revision. Before rollout, verify the immutable running image and the
+candidate registry digest; source matching alone does not establish a running
+image ID or registry digest. Verify that the exact previous image is available
+before swapping and capture its image reference for rollback. Keep unconfirmed
+remote work quarantined until reconciled.
+
 On failure, stop new dispatch and restore the previous image digest and
 configuration. When schema changes are involved, test the database/data restore
 before rollout; an image-only rollback may be unsafe. The owner must approve any
 operation that could discard data. Retain backups; do not delete them as part of
-rollback.
+rollback. Rollback also restores the earlier security behavior. If authorization
+differs after rollback, inspect the ownership state; do not clear ownership to
+make the difference disappear.
 
 ## Migration and test notes
 
@@ -145,13 +186,16 @@ The old `hex.2` CI regression synchronization section described a test race that
 is already addressed in the current tree. The old `hex.3` wake-environment
 transport implementation is superseded by the upstream release and is recorded
 as dropped above. Release-specific `hex.4` image references and rollback details
-are stale; the current digest-based procedure above replaces them. The old
-security-backport commit-by-commit list is consolidated into the current patch
-disposition because those commits are now represented by the upstream release
-or retained fork behavior.
+are stale; the current source/version, digest verification, and captured-image
+rollback procedure above replaces them. The old security-backport commit list is
+consolidated into the current patch disposition because those fixes are now
+represented by the upstream release or retained fork behavior; the active
+security and authorization safeguards remain in force. The old `hex.5` combined
+branch narrative is historical and its current patch dispositions are listed
+above.
 
-- **Photon resume handoff wakeup synchronization (upstream #26656, commit `c16e63e5cb82fa8265cf562175d6f10d2eb02fbb`) — backported, test-only.** `resumeOriginalHandoff` retries pending deliveries while waiting up to 10 seconds for the exact single expected wakeup. This accounts for the existing 2-second retry when endpoint-row authorization meets transient contention; the cardinality assertion is unchanged.
-
-- **Photon linked-chat and DM wakeup synchronization (upstream #27035, commit `da359ec130b702d0b7582796181375e365c2c586`) — backported, test-only.** The shared link helper and the DM continuation test retry pending deliveries while waiting for their expected principal and exactly two wakeups. Assertions and expected values remain unchanged; a permanently missing event still fails after 10 seconds.
-
-- **Native Runner integration test build reuse — fork CI setup + test guard.** The dedicated `server-native-runner` job builds the release runner before Vitest. That lane now marks the binary prebuilt, and `dot-runner.test.ts` verifies the expected artifact exists instead of unconditionally invoking a second Cargo build. Non-prebuilt local/test runs still build as before. No runtime code changed.
+The upstream `commitperclip` bot remains disabled in the fork settings. It needs
+upstream bot credentials and dependency-graph configuration, and its
+`pull_request_target` workflow reads the base workflow. Keep independent human
+and agent review required; re-enable the bot only after a reviewed,
+fork-compatible configuration is available.
