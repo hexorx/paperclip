@@ -149,3 +149,5 @@ are stale; the current digest-based procedure above replaces them. The old
 security-backport commit-by-commit list is consolidated into the current patch
 disposition because those commits are now represented by the upstream release
 or retained fork behavior.
+
+- **Photon resume handoff wakeup synchronization (upstream #26656, commit `c16e63e5cb82fa8265cf562175d6f10d2eb02fbb`) — backported, test-only.** `resumeOriginalHandoff` retries pending deliveries while waiting up to 10 seconds for the exact single expected wakeup. This accounts for the existing 2-second retry when endpoint-row authorization meets transient contention; the cardinality assertion is unchanged.
