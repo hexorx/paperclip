@@ -151,3 +151,5 @@ disposition because those commits are now represented by the upstream release
 or retained fork behavior.
 
 - **Photon resume handoff wakeup synchronization (upstream #26656, commit `c16e63e5cb82fa8265cf562175d6f10d2eb02fbb`) — backported, test-only.** `resumeOriginalHandoff` retries pending deliveries while waiting up to 10 seconds for the exact single expected wakeup. This accounts for the existing 2-second retry when endpoint-row authorization meets transient contention; the cardinality assertion is unchanged.
+
+- **Photon linked-chat and DM wakeup synchronization (upstream #27035, commit `da359ec130b702d0b7582796181375e365c2c586`) — backported, test-only.** The shared link helper and the DM continuation test retry pending deliveries while waiting for their expected principal and exactly two wakeups. Assertions and expected values remain unchanged; a permanently missing event still fails after 10 seconds.
